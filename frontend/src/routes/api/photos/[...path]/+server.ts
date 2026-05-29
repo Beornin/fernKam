@@ -14,6 +14,9 @@ async function proxy(request: Request, path: string): Promise<Response> {
 		if (body) init.body = body;
 	}
 	const res = await fetch(backendUrl, init);
+	if (res.status === 204 || res.status === 205) {
+		return new Response(null, { status: res.status });
+	}
 	const data = await res.text();
 	return new Response(data, {
 		status: res.status,
