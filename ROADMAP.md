@@ -1303,6 +1303,19 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
   0.5 s for a 114 MB TIFF per write. End to end on a real photo: the tag reached the file 9 s after
   the edit, the database recorded the write, and the viewer's new File row went from "Writing in a
   few seconds…" to "Up to date".
+- **Tag write-back fixed** (2026-11-30). The audit pass's keyword-path change (below) shadowed
+  `build_photo_payload`'s `tag_names` parameter with a list, so any photo with a tag raised
+  `AttributeError` and neither DB → Files nor the automatic write could write it: the newest write
+  in the database was 2026-11-04, and 50 tagged photos were pending. Found from one photo whose tag
+  never reached its file; reproduced in the running app (queued, dropped within 14 s, still
+  pending; a manual write said "1 could not be written" with no reason). The parameter is now
+  `path_names`, a test builds a tagged photo's payload end to end (the old test covered only
+  `hierarchical_names`), and a failed batch names its error in the task report. After the rebuild
+  the same photo wrote in 1 s. Automatic writes still wait while a scan runs (file jobs own the
+  disk), so an edit made during the start-up scan stays pending until it ends. Also: the Models
+  panel follows an index run to its result instead of showing "Indexing…" after it finished. Not
+  found: why this session's warnings never reached the Logs table (the sink's insert counter
+  stayed 0).
 - **Audit pass** (2026-11-10, measured on the 122k-photo library; migration 0039, `background.py`,
   `sql_util.py`):
   - *Bugs.* The Reference tag crashed the photo list (41,654 descendant ids sent as query
