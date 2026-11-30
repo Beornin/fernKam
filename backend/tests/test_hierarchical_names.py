@@ -34,6 +34,18 @@ def main() -> None:
     assert hierarchical_names("Unknown.Path", {}) == "Unknown/Path"                                   # no names known
     for path in (p, "Wildlife.Frogs.Old_Label", "Wildlife.Bats.A_B", "Unknown.Path"):
         assert roundtrip(path, names) == path, path                                                    # same tag back
+    # End to end through build_photo_payload: it once shadowed this dict with a list of names, so
+    # every photo with a tag failed to write (both DB → Files and the automatic write).
+    import fernkam.thumbnails as th
+    from types import SimpleNamespace as NS
+    from fernkam.metadata_sync import build_photo_payload
+    th.photo_disk_path = lambda album, name: Path(__file__)   # any file that exists
+    photo = NS(album_path="a", filename="b.jpg", synced_meta=None, research=None, rating=0,
+               color_label=None, title=None, caption=None, width=1, height=1)
+    tag = NS(path=p, name="Cope's Gray Treefrog (Dryophytes chrysoscelis)")
+    assert build_photo_payload(photo, [tag], [], names)["HierarchicalSubject"] == [
+        "Wildlife|Frogs|Cope's Gray Treefrog (Dryophytes chrysoscelis)"]
+    assert build_photo_payload(photo, [tag], [])["HierarchicalSubject"] == [p.replace(".", "|")]   # no names given
     print("ok - keyword paths use names and read back to the same tag")
 
 

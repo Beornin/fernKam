@@ -41,11 +41,24 @@
 		return info?.left.length && left <= info.left.length ? `Try the ${left} again` : 'Index the rest';
 	}
 
+	// Show a task's message under its model until it ends, so a run that finishes in a second
+	// ("indexed 0 photos (6 unreadable)") still says what it did instead of looking like nothing happened.
+	async function follow(key: string, taskId: string | null, fallback: string) {
+		started = { ...started, [key]: fallback };
+		while (taskId && open) {
+			await new Promise(r => setTimeout(r, 1500));
+			const t = (await api.sync.tasks().catch(() => null))?.tasks.find(x => x.id === taskId);
+			if (!t) return;
+			started = { ...started, [key]: t.message };
+			if (t.status !== 'running' && t.status !== 'pending') return;
+		}
+	}
+
 	async function install(m: ImageModelInfo) {
 		try {
 			// CLIP is built in: its indexer is Discover's.
-			await (m.source === 'builtin' ? api.semantic.embed() : api.tagReview.installModel(m.key));
-			started = { ...started, [m.key]: m.installed ? 'Indexing new photos…' : (m.source === 'export' ? 'Building from the official weights…' : 'Downloading…') };
+			const r = await (m.source === 'builtin' ? api.semantic.embed() : api.tagReview.installModel(m.key));
+			follow(m.key, r.task_id, ('message' in r && r.message) || (m.installed ? 'Indexing new photos…' : (m.source === 'export' ? 'Building from the official weights…' : 'Downloading…')));
 			load();
 		} catch (e) {
 			notify(e instanceof Error ? e.message : String(e), 'danger');
@@ -54,8 +67,7 @@
 
 	async function addText(m: ImageModelInfo) {
 		try {
-			await api.tagReview.installText(m.key);
-			started = { ...started, [m.key]: 'Downloading the text tower…' };
+			follow(m.key, (await api.tagReview.installText(m.key)).task_id, 'Downloading the text tower…');
 		} catch (e) {
 			notify(e instanceof Error ? e.message : String(e), 'danger');
 		}
@@ -145,7 +157,7 @@
 							<p class="mt-1 text-amber-300 flex items-center gap-1"><AlertTriangle size={11} /> Slow without a GPU: expect hours for a large library.</p>
 						{/if}
 						{#if started[m.key]}
-							<p class="mt-1 text-emerald-400">{started[m.key]} Progress is on the Tasks page.</p>
+							<p class="mt-1 text-emerald-400">{started[m.key]}</p>
 						{/if}
 						{#if m.source === 'builtin'}
 							{#if !m.installed}<p class="mt-1 text-zinc-500">Index it on <a href="/discover" class="underline">Discover</a>.</p>

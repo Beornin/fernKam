@@ -284,6 +284,9 @@ async def write_metadata_all(
                 if isinstance(r, Exception):
                     errors += len(batch)
                     logger.warning("[write-metadata] batch error: %s", r)
+                    if len(failures) < 50:   # say why, instead of "N could not be written" with no reason
+                        failures.append({"file": f"{len(batch)} photos from id {batch[0]}",
+                                         "error": f"{type(r).__name__}: {r}"})
                     continue
                 n_ok, failed, n_reread = r
                 ok += n_ok
