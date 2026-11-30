@@ -610,7 +610,7 @@ async def tag_names_for(db, tags: list) -> dict[str, str]:
     return {r[0]: r[1] for r in rows}
 
 
-def build_photo_payload(photo, tags: list, faces: list, tag_names: Optional[dict[str, str]] = None) -> Optional[dict]:
+def build_photo_payload(photo, tags: list, faces: list, path_names: Optional[dict[str, str]] = None) -> Optional[dict]:
     """Build an exiftool JSON payload dict for one photo.
 
     Returns None if the source file does not exist.
@@ -626,7 +626,7 @@ def build_photo_payload(photo, tags: list, faces: list, tag_names: Optional[dict
     payload: dict = {"SourceFile": str(src)}
 
     tag_names = [t.name for t in tags]
-    tag_paths = [hierarchical_names(str(t.path), tag_names) if tag_names is not None else str(t.path).replace(".", "/")
+    tag_paths = [hierarchical_names(str(t.path), path_names) if path_names is not None else str(t.path).replace(".", "/")
                  for t in tags]
 
     # Merge confirmed person names into Subject/HierarchicalSubject (DigiKam style)
