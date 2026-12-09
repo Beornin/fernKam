@@ -6,8 +6,19 @@ PostgreSQL catalogue next to them for search, faces, tags and culling. It writes
 into the files (embedded XMP) when you ask it to, and picks up edits other programs make to
 them.
 
-It runs as a local web app (FastAPI + SvelteKit). An optional Windows launcher (`fernKam.exe`)
-shows it in a native window.
+It grew out of a wildlife photographer's library (well over 100,000 photos, RAW + JPEG, film
+scans), so besides family-album features it is strong on species: identifying them from photos
+you've already labelled, filing a shoot into species folders, and exporting web copies with
+the names and data researchers search for.
+
+It runs as a local web app (FastAPI + SvelteKit) on your own machine; there is no account and
+no cloud. An optional Windows launcher (`fernKam.exe`) shows it in a native window. The only
+outside calls are optional: model downloads (Hugging Face), species lookups (GBIF; only names
+and rough place boxes are sent), and a one-time US county map (US Census).
+
+**New here?** [Requirements](#requirements) → [Quick start](#quick-start) →
+[Using it](#using-it). [WORKFLOWS.md](WORKFLOWS.md) says exactly what each action does to the
+database and to your files.
 
 ## Features
 
@@ -40,16 +51,23 @@ shows it in a native window.
     photo, and fernKam measures how often it agrees with you. It never trains anything.
   - **Find by name**: before a tag has any approved photos, search for it by its name to get
     the first ones quickly.
-- **Culling**: keyboard-driven Review Mode (`1`–`5` rate, `0` clear, `X` reject, wheel zoom),
-  shift-click range selection, and a right-click menu.
+- **Cull mode**: keyboard culling of a shoot (`1`–`5` rate, `0` clear, `X` reject, Delete to
+  the Recycle Bin, wheel zoom), with bursts grouped so a 20 fps sequence is quick to pick from.
+  A species panel suggests what each photo shows from the photos you've already identified
+  (BioCLIP 2), **T** marks a photo *To do*, and **File into species folders** moves each shot,
+  with its RAW and edits, into `Portfolio/<group>/<Common (Latin)>/`.
 - **Library tools**: exact (SHA-256) duplicate finder with folder-priority auto-clean, RAW+JPEG
   stacks, date inference for undated photos, reverse geocoding (offline), and pipeline
-  workflows (sort, move stray RAWs, remove unkept RAWs, promote to portfolio). Every workflow
-  has a dry-run preview.
+  workflows (remove unkept RAWs, sort a shoot by date, move stray RAWs into `RAW/`, sync tags
+  across RAW+JPEG stacks, portfolio keywords). Every workflow has a dry-run preview.
+- **Edit and share**: right-click → *Edit in Affinity Photo* (or any editor, `EDITOR_EXE`),
+  web-sized copies for Flickr or any site carrying species, place and rights keywords, and
+  smaller full-size copies for sending. Copies go to an export folder; nothing is uploaded.
 - **Metadata in the files**: tags, ratings, labels, captions and named face regions are written
-  into the files as embedded XMP, in a digiKam-compatible format. Only photos with unsaved
-  changes are written, and a file that can't be written stays pending for the next run.
-  Right-click any selection to reread it from, or write it to, its files.
+  into the files as embedded XMP, in a digiKam-compatible format. A hand edit writes itself to
+  the file a few seconds later; bulk jobs wait for **Maintenance → DB → Files**. A file that
+  can't be written stays pending for the next run. Right-click any selection to reread it from,
+  or write it to, its files.
 - **Stays in sync with other programs**: fernKam refreshes from disk at startup and watches the
   library while running. An edit made elsewhere (Lightroom, digiKam, exiftool) is merged field by
   field: changes only in the file are taken, unsaved fernKam edits survive, and where both
@@ -59,20 +77,6 @@ shows it in a native window.
   digiKam). A re-edited picture gets fresh thumbnails, faces and search embedding.
 - **Maintenance**: background tasks you can watch and cancel, one-click database backup and
   restore, VACUUM/REINDEX, and an in-app log viewer.
-
-## Recent changes
-
-- **Tag Review** (left rail): every tag from files starts unverified; you approve
-  or reject them like faces, and only those decisions teach fernKam. It then suggests tags
-  using several image models (CLIP, SigLIP 2, BioCLIP 2 for wildlife), where and when the
-  photo was taken (with GBIF species ranges), and a local vision model in Ollama as a second
-  opinion. See [Tag Review models](#tag-review-models).
-- **Honours edits made in other programs**: refresh from disk at startup, a live folder
-  watcher, a field-by-field merge with **Changed outside fernKam** (restore what was
-  replaced), and moved or renamed files keep their tags.
-- **Write-back** goes into the files only (no sidecars), per file, retrying only failures;
-  right-click to reread from or write to files.
-- Upgrading? See [Updating an existing install](#updating-an-existing-install).
 
 ## How it fits together
 
@@ -109,6 +113,14 @@ Windows is the primary platform (the launcher, CUDA paths and "Reveal in Explore
 it). The backend and UI also run on Linux and macOS.
 
 ## Quick start
+
+Install the [requirements](#requirements) first (uv, Node.js 22, exiftool; Docker Desktop if
+you'll use the Docker database), then get the code:
+
+```sh
+git clone https://github.com/Beornin/fernKam.git
+cd fernKam
+```
 
 ### 1. Get a database
 
@@ -167,6 +179,53 @@ fernKam runs. **Quick Scan** on the Home page runs the same scan on demand. For 
 open **Discover** and start indexing; after that, new and re-edited photos are indexed
 automatically. The CLIP model (~600 MB) downloads on first use. So does the face model
 (~300 MB), on the first scan.
+
+## Using it
+
+A good first session, once the first scan is done:
+
+1. **Look around.** **Albums** mirrors your folders, **Timeline** and **Map** show when and
+   where, **Search** finds text, camera and lens, and **Discover** finds things by description
+   ("heron in flight") once its index is built.
+2. **People.** **Face Review** shows the faces found. Name a few photos of each person; fernKam
+   then suggests that person elsewhere, and auto-confirm (with a sensitivity slider) takes the
+   confident ones. Unknown faces are clustered, so a whole group can be named at once.
+3. **Tags.** Tags already in your files arrive *unverified*. On **Tag Review**, pick a tag,
+   click the photos that are wrong and press Enter to approve the rest. After 8 approvals a tag
+   learns and starts suggesting itself on other photos. [Tag Review models](#tag-review-models)
+   makes the suggestions much better.
+4. **Save to the files.** Your edits live in the catalogue first. Single hand edits write
+   themselves to the file a few seconds later; after bulk work (Tag Review, auto-confirm), run
+   **Maintenance → DB → Files**. Other programs then see the same tags, ratings and faces.
+5. **A new shoot** (optional; the [library layout](#library-layout-optional) below): copy the
+   card into `AA_RAW/<shoot>/`, open it and press **Cull**, then **Workflows → Remove Non-Keep
+   RAW**, and file the keepers into species folders from Cull mode, or move them by date with
+   **Sort by Date**.
+
+Everything that moves or deletes files previews first and asks before applying; deleting
+means the Recycle Bin. Long jobs run in the background: the status bar and **Tasks** show
+progress, and most can be cancelled. [WORKFLOWS.md](WORKFLOWS.md) covers every action.
+
+## Library layout (optional)
+
+fernKam catalogues whatever is under `LIBRARY_ROOT`, in any folder structure. Only the
+**Workflows** page and Cull mode's filing assume a pipeline, and every name is a setting in
+`backend/.env` (or can be typed into the workflow's card):
+
+```
+<LIBRARY_ROOT>/
+├── AA_RAW/<shoot>/                       RAW_INTAKE_FOLDER: straight off the card
+│   └── jpg/                              (a RAW developer's JPEGs, used for culling)
+├── AB_TO_SORT/SORT ME/                   staging for Sort by Date
+├── AC_SORTED/YYYY/MM/                    Sort by Date's output, to check before archiving
+├── Ordered by Dates/YYYY/MM/             DEDUP_ARCHIVE_FOLDER: the dated archive
+└── Portfolio/<group>/<Common (Latin)>/   PORTFOLIO_FOLDER: one folder per species
+    ├── RAW/                              its RAW files
+    └── dng/                              its DNGs
+```
+
+Species folders named "Common name (Latin name)" are what Cull mode files into and what
+**Workflows → Portfolio Keywords and Tags** reads, so the folder and the species tag always agree.
 
 ## Tag Review models
 

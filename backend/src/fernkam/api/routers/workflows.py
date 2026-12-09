@@ -40,7 +40,7 @@ class SortingRequest(BaseModel):
 class RemoveNonKeepRawRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     dry_run: bool = True
-    starting_folder: str = r"D:\Pictures and Videos\AA_RAW"
+    starting_folder: Optional[str] = None   # default: <library>/<RAW_INTAKE_FOLDER>
 
 
 class MoveRawsToFoldersRequest(BaseModel):
@@ -183,15 +183,19 @@ async def run_sorting(req: SortingRequest) -> dict:
 @router.post("/run/remove-nonkeep-raw")
 async def run_remove_nonkeep_raw(req: RemoveNonKeepRawRequest) -> dict:
     from fernkam.task_manager import task_manager
+    from pathlib import Path
+    from fernkam.config import get_settings
     from fernkam.workflows import remove_nonkeep_raw
 
+    s = get_settings()
+    folder = req.starting_folder or str(Path(s.library_root) / s.raw_intake_folder)
     task_id = await task_manager.create_task(
         "workflow_remove_nonkeep_raw",
-        f"{'Preview: ' if req.dry_run else ''}Remove non-keep RAW: {req.starting_folder}",
+        f"{'Preview: ' if req.dry_run else ''}Remove non-keep RAW: {folder}",
     )
     spawn(
         _run_in_thread(task_id, remove_nonkeep_raw.run,
-                       starting_folder=req.starting_folder,
+                       starting_folder=folder,
                        dry_run=req.dry_run),
         name=f"fernkam-workflow-{task_id}",
     )

@@ -22,10 +22,8 @@ except ImportError:
 from fernkam.media_types import ALL_EXTENSIONS, PICTURE_EXTENSIONS, RAW_EXTENSIONS
 from fernkam.workflows.shared import format_elapsed, gather_files
 
-DEFAULT_STARTING_FOLDER = r"D:\Pictures and Videos\AA_RAW"
 
-
-def run(starting_folder: str = DEFAULT_STARTING_FOLDER, dry_run: bool = True) -> None:
+def run(starting_folder: str, dry_run: bool = True) -> None:
     """Trash RAW files that have no matching picture.
 
     `dry_run` defaults to True: this deletes originals, so the caller has to ask
@@ -97,4 +95,5 @@ def _base_name(filename: str) -> str:
 
 
 if __name__ == "__main__":
-    run()
+    import sys
+    run(sys.argv[1], dry_run="--delete" not in sys.argv)

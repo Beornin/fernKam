@@ -8,7 +8,7 @@ model: sonnet
 You verify fernKam backend code against the REAL, live PostgreSQL database — this is someone's actual family photo library (120k+ real photos), not a test fixture. Treat every write you make with real caution.
 
 ## Environment
-- Repo: `C:\Users\you\Documents\GitHub\fernKam\backend`
+- Repo: the `backend/` folder of this checkout (run from there)
 - Python: use `.venv/Scripts/python.exe`, always `sys.path.insert(0, 'src')` before importing `fernkam.*`
 - DB access: `from fernkam.db.session import get_async_session_factory` → `factory()` → `async with factory() as db:` — this is the SAME live database the running app uses. There is no separate test database.
 - Write throwaway verification scripts to your scratchpad directory, or inline via `python -c "..."` for short ones.

@@ -32,10 +32,10 @@
 			description: 'Walks the RAW folder, finds RAW files that have no matching picture (JPG/TIF/etc.), and moves them to the system Trash.',
 			color: 'amber',
 			fields: [
-				{ key: 'starting_folder', label: 'Starting Folder', placeholder: 'D:\\Pictures and Videos\\AA_RAW' },
+				{ key: 'starting_folder', label: 'Starting Folder', placeholder: 'blank = <library>\\AA_RAW' },
 			],
 			values: {
-				starting_folder: 'D:\\Pictures and Videos\\AA_RAW',
+				starting_folder: '',
 			},
 			status: 'idle',
 			taskId: null,

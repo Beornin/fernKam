@@ -1303,6 +1303,14 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
   0.5 s for a 114 MB TIFF per write. End to end on a real photo: the tag reached the file 9 s after
   the edit, the database recorded the write, and the viewer's new File row went from "Writing in a
   few seconds…" to "Up to date".
+- **Ready to share** (2026-12-09). Every version of every file and every commit message was
+  scanned for personal details and secrets: a personal test video and old local database
+  passwords were found in early commits and removed from the whole history, along with paths
+  that named the machine's user. Remove Non-Keep RAW now defaults to the library's own
+  `RAW_INTAKE_FOLDER` (it was one machine's `D:\` path), like Sort by Date. The README says
+  who fernKam is for, what it sends outside (optional model downloads, GBIF names, a county
+  map), how to get the code, a first session, and the optional library layout; its stale
+  "Recent changes" and "promote to portfolio" are gone.
 - **Tag write-back fixed** (2026-11-30). The audit pass's keyword-path change (below) shadowed
   `build_photo_payload`'s `tag_names` parameter with a list, so any photo with a tag raised
   `AttributeError` and neither DB → Files nor the automatic write could write it: the newest write
