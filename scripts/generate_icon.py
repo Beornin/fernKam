@@ -1,132 +1,67 @@
-"""Generate assets/fernkam.ico — an original mirrorless-camera-and-lens icon.
+"""Generate assets/fernkam.ico: the fernKam mark, a fern frond inside autofocus brackets.
 
-Not a reproduction of any manufacturer's logo/branding; just a flat,
-professional-camera-style silhouette (EVF hump, deep grip, large lens with
-aperture rings) in fernKam's dark theme, matching launcher.py's splash
-screen colors. Draws at high resolution with supersampling for crisp edges,
-then exports the standard multi-res Windows .ico.
+Same shapes as frontend/static/favicon.svg (64-unit grid), drawn supersampled for crisp
+edges, then exported as a multi-size Windows .ico.
 
-Run: python scripts/generate_icon.py
+Run: python scripts/generate_icon.py [preview.png]
 """
+import sys
 from pathlib import Path
+
 from PIL import Image, ImageDraw
 
 OUT = Path(__file__).resolve().parent.parent / "assets" / "fernkam.ico"
-S = 1024  # supersampled canvas size
-
-# fernKam splash palette
-BG_TOP = (34, 38, 46)
-BG_BOTTOM = (18, 20, 25)
-BODY = (86, 92, 104)
-BODY_EDGE = (128, 135, 150)
-BODY_LIGHT = (110, 117, 131)
-LENS_BARREL = (44, 47, 55)
-LENS_RING = (96, 102, 115)
-GLASS_OUTER = (24, 45, 66)
-GLASS_INNER = (110, 168, 254)  # accent blue, matches splash spinner
-GLASS_HILITE = (210, 230, 255)
-ACCENT = (255, 107, 90)  # shutter-button accent, warm not literal-red-logo
+S = 1024                 # supersampled canvas
+K = S / 64               # one unit of the 64-unit grid
+BG, BRACKET, STEM, LEAF = (13, 21, 17), (214, 211, 209), (16, 185, 129), (52, 211, 153)
+LEAVES = [(46, 13.5), (39.5, 12.5), (33, 11), (27, 9), (21.5, 6.5)]   # (y, size), as in the SVG
 
 
-def rounded_square_bg(draw: ImageDraw.ImageDraw) -> None:
-    for y in range(S):
-        t = y / S
-        r = int(BG_TOP[0] + (BG_BOTTOM[0] - BG_TOP[0]) * t)
-        g = int(BG_TOP[1] + (BG_BOTTOM[1] - BG_TOP[1]) * t)
-        b = int(BG_TOP[2] + (BG_BOTTOM[2] - BG_TOP[2]) * t)
-        draw.line([(0, y), (S, y)], fill=(r, g, b))
+def quad(p0, p1, p2, n=24):
+    """Points along a quadratic Bézier."""
+    return [((1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t * t * p2[0],
+             (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t * t * p2[1]) for t in (i / n for i in range(n + 1))]
 
 
-def build() -> Image.Image:
-    img = Image.new("RGB", (S, S))
-    draw = ImageDraw.Draw(img)
-    rounded_square_bg(draw)
+def cubic(p0, p1, p2, p3, n=24):
+    """Points along a cubic Bézier."""
+    return [tuple((1 - t) ** 3 * a + 3 * (1 - t) ** 2 * t * b + 3 * (1 - t) * t * t * c + t ** 3 * e
+                  for a, b, c, e in zip(p0, p1, p2, p3)) for t in (i / n for i in range(n + 1))]
 
-    # Mask the gradient into a rounded-square badge (Windows 11 icon convention)
-    mask = Image.new("L", (S, S), 0)
-    mdraw = ImageDraw.Draw(mask)
-    pad = int(S * 0.06)
-    mdraw.rounded_rectangle([pad, pad, S - pad, S - pad], radius=int(S * 0.22), fill=255)
-    badge = Image.composite(img, Image.new("RGB", (S, S), BG_BOTTOM), mask)
-    img = badge
-    draw = ImageDraw.Draw(img)
 
-    cx, cy = S // 2, int(S * 0.58)
-
-    # Camera body (rounded rect) with an EVF hump on top-left and a grip bulge on the right
-    body_w, body_h = int(S * 0.64), int(S * 0.26)
-    bx0, by0 = cx - body_w // 2, cy - body_h // 2
-    bx1, by1 = cx + body_w // 2, cy + body_h // 2
-    draw.rounded_rectangle([bx0, by0, bx1, by1], radius=int(S * 0.045), fill=BODY)
-    draw.rounded_rectangle([bx0, by0, bx1, by1], radius=int(S * 0.045), outline=BODY_EDGE, width=int(S * 0.008))
-
-    # EVF hump (pentaprism-style bump, sits above the body's left-of-center)
-    evf_w = int(body_w * 0.26)
-    evf_h = int(S * 0.10)
-    evf_x0 = bx0 + int(body_w * 0.14)
-    evf_box = [evf_x0, by0 - evf_h, evf_x0 + evf_w, by0 + int(S * 0.02)]
-    draw.rounded_rectangle(evf_box, radius=int(S * 0.02), fill=BODY)
-    draw.rounded_rectangle(evf_box, radius=int(S * 0.02), outline=BODY_EDGE, width=int(S * 0.007))
-
-    # Grip bulge (right edge, lighter for depth/highlight)
-    draw.rounded_rectangle(
-        [bx1 - int(S * 0.07), by0, bx1 + int(S * 0.02), by1], radius=int(S * 0.035), fill=BODY_LIGHT
-    )
-
-    # Shutter-button accent, top-right of body
-    sb_r = int(S * 0.022)
-    sb_cx, sb_cy = bx1 - int(S * 0.045), by0 - int(S * 0.01)
-    draw.ellipse([sb_cx - sb_r, sb_cy - sb_r, sb_cx + sb_r, sb_cy + sb_r], fill=ACCENT)
-
-    # Lens barrel, centered on the body's front, overlapping the bottom edge
-    lens_r = int(S * 0.24)
-    lens_cy = cy + int(body_h * 0.30)
-    draw.ellipse([cx - lens_r, lens_cy - lens_r, cx + lens_r, lens_cy + lens_r], fill=LENS_BARREL)
-    draw.ellipse(
-        [cx - lens_r, lens_cy - lens_r, cx + lens_r, lens_cy + lens_r],
-        outline=LENS_RING,
-        width=int(S * 0.012),
-    )
-
-    # Aperture ring
-    ring_r = int(lens_r * 0.78)
-    draw.ellipse(
-        [cx - ring_r, lens_cy - ring_r, cx + ring_r, lens_cy + ring_r],
-        outline=LENS_RING,
-        width=int(S * 0.01),
-    )
-
-    # Glass (front element) with a soft highlight
-    glass_r = int(lens_r * 0.62)
-    draw.ellipse(
-        [cx - glass_r, lens_cy - glass_r, cx + glass_r, lens_cy + glass_r],
-        fill=GLASS_OUTER,
-    )
-    inner_r = int(glass_r * 0.72)
-    draw.ellipse(
-        [cx - inner_r, lens_cy - inner_r, cx + inner_r, lens_cy + inner_r],
-        fill=GLASS_INNER,
-    )
-    # crescent highlight
-    hl_r = int(inner_r * 0.55)
-    hl_cx, hl_cy = cx - int(inner_r * 0.35), lens_cy - int(inner_r * 0.35)
-    draw.ellipse([hl_cx - hl_r, hl_cy - hl_r, hl_cx + hl_r, hl_cy + hl_r], fill=GLASS_HILITE)
-    hl_r2 = int(hl_r * 0.78)
-    draw.ellipse(
-        [hl_cx - hl_r2 + int(S * 0.02), hl_cy - hl_r2 + int(S * 0.02), hl_cx + hl_r2 + int(S * 0.02), hl_cy + hl_r2 + int(S * 0.02)],
-        fill=GLASS_INNER,
-    )
-
+def draw() -> Image.Image:
+    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    u = lambda *xy: [(x * K, y * K) for x, y in zip(xy[::2], xy[1::2])]
+    d.rounded_rectangle((0, 0, S - 1, S - 1), radius=14 * K, fill=BG)
+    w = round(3.2 * K)
+    for pts in (u(12, 22, 12, 12, 22, 12), u(42, 12, 52, 12, 52, 22), u(52, 42, 52, 52, 42, 52), u(22, 52, 12, 52, 12, 42)):
+        d.line(pts, fill=BRACKET, width=w, joint="curve")
+        for x, y in (pts[0], pts[-1]):
+            d.ellipse((x - w / 2, y - w / 2, x + w / 2, y + w / 2), fill=BRACKET)
+    # stem: the SVG's cubic M32 51 C31 40 33 26 32 13, sampled
+    stem = cubic((32, 51), (31, 40), (33, 26), (32, 13), 40)
+    # the tip uncurls like a fiddlehead: M32 13 C32 8 38 7.5 38.5 11 C38.8 13.5 36 14.2 35 12.6
+    curl = [p for a, b, c, e in (((32, 13), (32, 8), (38, 7.5), (38.5, 11)), ((38.5, 11), (38.8, 13.5), (36, 14.2), (35, 12.6)))
+            for p in cubic(a, b, c, e)]
+    d.line([(x * K, y * K) for x, y in stem + curl], fill=STEM, width=round(2.6 * K), joint="curve")
+    for y, s in LEAVES:
+        for dx in (-1, 1):
+            top = quad((32, y), (32 + dx * 0.45 * s, y - 0.62 * s), (32 + dx * s, y - 0.62 * s))
+            bottom = quad((32 + dx * s, y - 0.62 * s), (32 + dx * 0.5 * s, y - 0.12 * s), (32, y))
+            d.polygon([(x * K, yy * K) for x, yy in top + bottom], fill=LEAF)
     return img
 
 
-def main() -> None:
-    img = build()
-    img = img.resize((256, 256), Image.LANCZOS)
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    img.save(OUT, format="ICO", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-    print(f"wrote {OUT}")
-
-
 if __name__ == "__main__":
-    main()
+    img = draw()
+    OUT.parent.mkdir(exist_ok=True)
+    img.save(OUT, sizes=[(n, n) for n in (16, 24, 32, 48, 64, 128, 256)])
+    print(f"wrote {OUT}")
+    if len(sys.argv) > 1:   # a preview strip: 256, 64, 32, 16 px
+        strip = Image.new("RGBA", (256 + 64 + 32 + 16 + 5 * 16, 256 + 32), (40, 40, 40, 255))
+        x = 16
+        for n in (256, 64, 32, 16):
+            strip.alpha_composite(img.resize((n, n), Image.LANCZOS), (x, 16))
+            x += n + 16
+        strip.save(sys.argv[1])

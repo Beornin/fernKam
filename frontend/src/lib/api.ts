@@ -36,6 +36,11 @@ export interface CullFileResult {
   moved_ids?: number[];
   errors?: string[];
 }
+/** File shoots: an intake (AA_RAW) shoot, a species' destination, and a shoot's shots, each guessed. */
+export interface CullShoot { shoot: string; shots: number; date: string | null }
+export interface CullDest { id: number; name: string; group: string; dest: string; exists: boolean }
+export interface CullShot { id: number; tagged: number | null; guess: { id: number; name: string; share: number }[] }
+export interface CullGuess { shoot: string; shots: CullShot[]; species: Record<number, CullDest> }
 export interface CullExportResult { folder: string; saved: string[]; skipped: string[]; on_flickr: string[]; tags: string[] }
 
 export interface PhotoDetail extends PhotoSummary {
@@ -45,6 +50,7 @@ export interface PhotoDetail extends PhotoSummary {
   title: string | null;
   caption: string | null;
   research?: { keywords?: string[]; dwc?: Record<string, string> } | null;
+  gbif?: { tag: string; taxon_key: number | null; iucn: string | null; introduced: boolean }[];
   latitude: number | null;
   longitude: number | null;
   altitude: number | null;
@@ -472,6 +478,7 @@ export const api = {
       search?: string;
       date_from?: string;
       date_to?: string;
+      hide_types?: string;
       sort?: string;
       page?: number;
       page_size?: number;
@@ -544,6 +551,9 @@ export const api = {
     file: (photo_ids: number[], dry_run: boolean) =>
       fetch('/api/cull/file', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ photo_ids, dry_run }) })
         .then(r => okJson<CullFileResult>(r)),
+    shoots: () => get<CullShoot[]>('/api/cull/shoots'),
+    guess: (shoot: string) => get<CullGuess>('/api/cull/shoots/guess', { shoot }),
+    destination: (tag_id: number) => get<CullDest>(`/api/cull/destination/${tag_id}`),
     edit: (id: number) =>
       fetch(`/api/cull/edit/${id}`, { method: 'POST' }).then(r => okJson<{ opened: string }>(r)),
     /** Export for Web on exactly these pictures, into the export folder. Nothing is uploaded. */

@@ -3,6 +3,7 @@ import { api, type PhotoDetail, type TagOut, type FaceOut } from '$lib/api';
 import { X, ChevronLeft, ChevronRight, Star, MapPin, Camera, Aperture, User, Eye, EyeOff, Info, Trash2, ScanFace, Check, XCircle, Ban, Search } from '@lucide/svelte';
 import { goto } from '$app/navigation';
 import TagPicker from './TagPicker.svelte';
+import ScientificInfo from './ScientificInfo.svelte';
 import Histogram from './Histogram.svelte';
 import MiniMap from './MiniMap.svelte';
 import PersonPicker from './PersonPicker.svelte';
@@ -620,6 +621,8 @@ title="Show on map"
 <p class="text-xs text-zinc-500 mb-2">Tags</p>
 <TagPicker photoId={detail.id} bind:currentTags={liveTags} bind:unverified={liveUnverified} />
 </div>
+
+<ScientificInfo {detail} class="px-4 py-3 border-b border-zinc-800" headerClass="text-xs text-zinc-500 mb-2" />
 
 <!-- Faces panel -->
 {#if liveFaces.length > 0}

@@ -18,7 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 
 from fernkam.db.models.photos import Photo
-from fernkam.services.photo_query import SORT_OPTIONS, apply_sort, type_rank
+from fernkam.services.photo_query import SORT_OPTIONS, PhotoFilters, apply_sort, build_photo_query
 
 # Direction the keyset predicate in apply_cursor() walks ids for each sort.
 CURSOR_ID_DIRECTION = {
@@ -27,7 +27,7 @@ CURSOR_ID_DIRECTION = {
     "rating_desc": "DESC",
     "filename_asc": "ASC",
     "imported_at_desc": "DESC",
-    "type_asc": "ASC",
+    "size_desc": "DESC",
 }
 
 
@@ -46,9 +46,12 @@ def main() -> None:
     assert order_by("nonsense") == order_by("taken_at_desc")
     assert order_by("taken_at_desc") == "photos.taken_at DESC NULLS LAST, photos.id DESC"
 
-    # File type: JPG, TIFF, other pictures, RAW, then the rest (video, no extension).
-    names = ["clip.MP4", "a.NEF", "b.png", "c.tif", "d.JPG", "noext", "e.jpeg", "f.cr3"]
-    assert [type_rank(n) for n in sorted(names, key=type_rank)] == [0, 0, 1, 2, 3, 3, 4, 4]
+    # Hidden file types: their extensions are left out; a file with no extension stays.
+    import asyncio
+    q = asyncio.run(build_photo_query(PhotoFilters(hide_types="raw, video,bogus"), None))
+    sql = str(q.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert "'.nef'" in sql and "'.mp4'" in sql and "'.jpg'" not in sql and "IS NULL" in sql, sql
+    assert "NOT IN" not in str(asyncio.run(build_photo_query(PhotoFilters(hide_types=""), None)))
 
     print("ok - every sort has an id tiebreaker")
 

@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -22,14 +23,18 @@ from sqlalchemy import text
 
 from fernkam import auto_write
 from fernkam.api.deps import DB
+from fernkam.background import spawn
 from fernkam.config import BACKEND_DIR, get_settings
 from fernkam.media_types import RAW_EXTENSIONS
 from fernkam.workflows.export_web import IMAGES, _key, core_stem, folder_species
 
 router = APIRouter()
 
-# A species tag: Wildlife.<group>.<species ...>, not a fact tag.
-_SPECIES = "t.path <@ 'Wildlife' AND nlevel(t.path) >= 3 AND NOT t.is_fact"
+# A species tag: Wildlife.<group>.<species ...>, not a fact tag, and not a sub-group such as
+# Woodpeckers or Rattlesnakes (a tag with species under it).
+# ponytail: "no children" is the test; a species given subspecies tags would stop counting as one.
+_SPECIES = ("t.path <@ 'Wildlife' AND nlevel(t.path) >= 3 AND NOT t.is_fact "
+            "AND NOT EXISTS (SELECT 1 FROM tags c WHERE c.parent_id = t.id)")
 _SUBDIRS = ("", "jpg", "RAW", "dng")          # where a photo's versions live, beside it or below
 _EXT = re.compile(r"(\.[A-Za-z0-9]{1,5})+$")  # ".NEF", ".NEF.dop", ".jpg.xmp"
 
@@ -140,17 +145,20 @@ async def photo_info(photo_id: int, db: DB) -> dict:
         v = (await db.execute(text(sp.vector_sql()), {"ids": [photo_id]})).first()
         if not v:
             continue
-        await _hnsw_settings(db, 40)
-        where = (f"p.id <> {int(photo_id)} AND EXISTS (SELECT 1 FROM photo_tags x JOIN tags t ON t.id = x.tag_id "
-                 f"WHERE x.photo_id = p.id AND x.verified_at IS NOT NULL AND {_SPECIES})")
-        nb = (await db.execute(text(sp.nearest_sql(where)), {"w": v[1], "k": 40})).all()
-        if not nb:
-            continue
-        score = {r[0]: max(float(r[1]), 0.0) for r in nb}
+        # The 400 nearest of all photos, then the 40 nearest of those with an approved species: a
+        # filter inside the vector search made it check species per candidate (0.5 s, against 0.01 s).
+        # ponytail: a photo whose 400 nearest hold under 40 identified ones is guessed from fewer.
+        await _hnsw_settings(db, 200)
+        nb = (await db.execute(text(sp.nearest_sql(f"p.id <> {int(photo_id)}")), {"w": v[1], "k": 400})).all()
         rows = (await db.execute(text(f"""
             SELECT x.photo_id, t.id, t.name, g.name AS grp FROM photo_tags x JOIN tags t ON t.id = x.tag_id
             JOIN tags g ON g.path = subpath(t.path, 0, 2)
-            WHERE x.photo_id = ANY(:ids) AND x.verified_at IS NOT NULL AND {_SPECIES}"""), {"ids": list(score)})).all()
+            WHERE x.photo_id = ANY(:ids) AND x.verified_at IS NOT NULL AND {_SPECIES}"""), {"ids": [r[0] for r in nb]})).all()
+        have = {r.photo_id for r in rows}
+        score = dict([(r[0], max(float(r[1]), 0.0)) for r in nb if r[0] in have][:40])
+        if not score:
+            continue
+        rows = [r for r in rows if r.photo_id in score]
         weight: Counter = Counter()
         names = {}
         for r in rows:
@@ -285,6 +293,7 @@ async def file_to_species(db: DB, photo_ids: list[int] = Body(...), dry_run: boo
                 src, dst = Path(a), Path(b)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(src, dst)
+                _log_move(a, b)
                 old = src.parent.relative_to(lib).as_posix()
                 new = dst.parent.relative_to(lib).as_posix()
                 moved_ids += (await db.execute(text(
@@ -309,7 +318,98 @@ async def file_to_species(db: DB, photo_ids: list[int] = Body(...), dry_run: boo
                     x.rmdir()
             except OSError:
                 pass
+    if filed:
+        from fernkam.api.routers.sync.library import bump_library_version
+        bump_library_version()   # open views of the old and new folders reload
+        spawn(_after_filing(sorted({p["dest"] for p in plan if p["id"] in filed})), name="fernkam-after-filing")
     return {**summary, "filed": filed, "moved_ids": moved_ids, "errors": errors}
+
+
+async def _after_filing(folders: list[str]) -> None:
+    """What Portfolio keywords and tags gives a species folder (GBIF and Status tags, camera tags,
+    research words and Darwin Core, RAW stacked with its JPG, Refs), then what changed there written
+    into the files, as DB → Files would. Both show in Tasks."""
+    from fernkam.api.routers.workflows import keywords_then_write
+    from fernkam.task_manager import task_manager
+
+    lib = Path(get_settings().library_root)
+    task_id = await task_manager.create_task(
+        "workflow_portfolio_keywords", f"After filing: keywords and tags for {', '.join(f.rsplit('/', 1)[-1] for f in folders)}")
+    await keywords_then_write(task_id, [str(lib / f) for f in folders])
+
+
+def _log_move(a: str, b: str) -> None:
+    """backend/data/file_moves.csv: every file filing moved, from and to, to undo by hand."""
+    with (BACKEND_DIR / "data" / "file_moves.csv").open("a", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerow([datetime.now().isoformat(timespec="seconds"), a, b])
+
+
+# ── File shoots: what's in the intake folder, guessed, for approving before filing ──
+
+@router.get("/shoots")
+async def shoots(db: DB) -> list[dict]:
+    """The intake folder's (AA_RAW's) shoots: a folder with its jpg/ RAW/ dng/, its shots and date."""
+    intake = get_settings().raw_intake_folder.strip("/")
+    rows = (await db.execute(text("""
+        SELECT album_path, filename, taken_at FROM photos
+        WHERE status = 1 AND (album_path = :r OR starts_with(album_path, :p))"""),
+        {"r": intake, "p": intake + "/"})).all()
+    keys: dict[str, set] = {}
+    first: dict[str, datetime] = {}
+    for r in rows:
+        b = base_dir(Path(r.album_path)).as_posix()
+        keys.setdefault(b, set()).add(file_key(r.filename))
+        if r.taken_at and (b not in first or r.taken_at < first[b]):
+            first[b] = r.taken_at
+    return sorted(({"shoot": b, "shots": len(k), "date": first[b].date().isoformat() if b in first else None}
+                   for b, k in keys.items()), key=lambda s: (s["date"] or "", s["shoot"]))
+
+
+async def _dest(db, tag_id: int) -> dict:
+    """Where a species would file (_destination), and whether that folder is there yet."""
+    r = (await db.execute(text("""SELECT t.name, g.name AS grp FROM tags t
+        JOIN tags g ON g.path = subpath(t.path, 0, 2) WHERE t.id = :t"""), {"t": tag_id})).first()
+    if not r:
+        raise HTTPException(404, "Tag not found")
+    s = get_settings()
+    lib = Path(s.library_root)
+    dest = await _destination(db, tag_id, r.name, r.grp, lib, s.portfolio_folder.strip("/"))
+    return {"id": tag_id, "name": r.name, "group": r.grp, "dest": dest, "exists": (lib / dest).is_dir()}
+
+
+@router.get("/destination/{tag_id}")
+async def destination(tag_id: int, db: DB) -> dict:
+    return await _dest(db, tag_id)
+
+
+@router.get("/shoots/guess")
+async def guess_shoot(db: DB, shoot: str = Query(...)) -> dict:
+    """A shoot's shots, each one's species guessed from approved photos (Cull's photo_info), with
+    where each guessed species would file. A shot already approved as a species keeps it (share 1).
+    One photo stands for each shot (its JPG if it has one, else the NEF); filing moves all its versions."""
+    rows = (await db.execute(text(f"""
+        SELECT p.id, p.filename, p.taken_at,
+               (SELECT x.tag_id FROM photo_tags x JOIN tags t ON t.id = x.tag_id
+                WHERE x.photo_id = p.id AND x.verified_at IS NOT NULL AND {_SPECIES} LIMIT 1) AS tagged
+        FROM photos p WHERE p.status = 1 AND p.album_path = ANY(:a)"""),
+        {"a": [shoot] + [f"{shoot}/{d}" for d in _SUBDIRS if d]})).all()
+    by_key: dict = {}
+    for r in rows:
+        k = file_key(r.filename)
+        if k not in by_key or r.filename.lower().endswith((".jpg", ".jpeg")):
+            by_key[k] = r
+    shots = sorted(by_key.values(), key=lambda r: (str(r.taken_at or ""), r.filename))
+    dests: dict[int, dict] = {}   # the top guesses' folders; another pick asks /destination
+    out = []
+    for r in shots:
+        if r.tagged and r.tagged not in dests:
+            dests[r.tagged] = await _dest(db, r.tagged)
+        guess = ([{"id": r.tagged, "name": dests[r.tagged]["name"], "share": 1.0}] if r.tagged else
+                 [{k: s[k] for k in ("id", "name", "share")} for s in (await photo_info(r.id, db))["suggestions"][:3]])
+        if guess and guess[0]["id"] not in dests:
+            dests[guess[0]["id"]] = await _dest(db, guess[0]["id"])
+        out.append({"id": r.id, "tagged": r.tagged, "guess": guess})
+    return {"shoot": shoot, "shots": out, "species": dests}
 
 
 # ── Edit and post ────────────────────────────────────────────────────────────

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { ask, notify } from '$lib/dialog.svelte';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
@@ -18,7 +18,7 @@
 	import MapView from '$lib/components/MapView.svelte';
 	import { ChevronLeft, ChevronRight, SlidersHorizontal, PanelLeftClose, PanelLeftOpen, PanelRightOpen, PanelRightClose, Clapperboard, Trash2, X, ZoomIn, ZoomOut, Maximize2, Map as MapIcon, Star, Loader } from '@lucide/svelte';
 	import RightPanel from '$lib/components/RightPanel.svelte';
-	import { statusCountStore, libraryVersionStore, thumbVersion, photosChanged } from '$lib/stores';
+	import { statusCountStore, libraryVersionStore, thumbVersion, photosChanged, hiddenTypesStore, FILE_TYPES } from '$lib/stores';
 	import { createLightboxNav } from '$lib/lightboxNav.svelte';
 	import { inferTab, readListFilterParams, buildFilterUrl, type ShellTab } from '$lib/shellFilters';
 
@@ -29,9 +29,8 @@
 	let referrer = $derived($page.url.searchParams.get('referrer') ?? null);
 	let backUrl = $derived($page.url.searchParams.get('back') ?? null);
 	let sort = $derived($page.url.searchParams.get('sort') ?? 'taken_at_desc');
-	let currentPage = $derived(Number($page.url.searchParams.get('page') ?? 1));
 	let activeTab = $derived<ShellTab>(inferTab($page.url.searchParams));
-	const PAGE_SIZE = 500;
+	const PAGE_SIZE = 500;   // photos per request as the grid scrolls (no page buttons)
 
 	const TABS: Array<{ key: ShellTab; label: string }> = [
 		{ key: 'albums', label: 'Albums' },
@@ -68,27 +67,55 @@
 
 	const lightbox = createLightboxNav();
 
-	// Aborts the in-flight list request when filters/page/sort change again
-	// before it resolves — without this, a slow earlier response could land
-	// after a newer one and show stale photos. The .catch() also stops a
-	// failed request from leaving the loading spinner stuck forever.
+	// One continuous list: the first PAGE_SIZE photos, then more (keyset cursor) as the grid
+	// scrolls near the end. Aborts the in-flight request when filters/sort change again before
+	// it resolves, so a slow earlier response can't land after a newer one and show stale photos.
+	// The .catch() also stops a failed request from leaving the loading spinner stuck forever.
 	let listAbort: AbortController | null = null;
+	let listParams: Record<string, unknown> = {};
+	let nextCursor: string | null = null;
+	let loadingMore = false;
+
+	async function fetchUpTo(params: Record<string, unknown>, want: number, signal: AbortSignal, cursor?: string) {
+		let items: PhotoSummary[] = [], total = 0;
+		do {
+			const d = await api.photos.list({ ...params, page_size: Math.min(2000, want - items.length), cursor }, signal);
+			items = items.concat(d.items); total = d.total; cursor = d.next_cursor ?? undefined;
+		} while (cursor && items.length < want);
+		return { items, total, cursor: cursor ?? null };
+	}
+
+	async function loadMore() {
+		if (!nextCursor || loadingMore || loading || !listAbort) return;
+		loadingMore = true;
+		const signal = listAbort.signal;
+		try {
+			const d = await fetchUpTo(listParams, PAGE_SIZE, signal, nextCursor);
+			if (signal.aborted) return;
+			photos = photos.concat(d.items);
+			total = d.total;
+			nextCursor = d.cursor;
+		} catch { /* aborted by a new list, or failed: the next scroll asks again */ }
+		finally { loadingMore = false; }
+	}
+
 	$effect(() => {
 		listAbort?.abort();
 		const controller = new AbortController();
 		listAbort = controller;
-		void reloadTick; // bumped after "Reread metadata from file"
+		void reloadTick; // bumped after "Reread metadata from file" and when the library changes
+		const params = { ...readListFilterParams($page.url.searchParams), sort, hide_types: $hiddenTypesStore.join(',') || undefined };
+		// The same list reloaded (the library changed) loads as far as you had scrolled, so you keep your place.
+		const same = JSON.stringify(params) === JSON.stringify(untrack(() => listParams));
+		const want = same ? Math.max(PAGE_SIZE, untrack(() => photos.length)) : PAGE_SIZE;
+		listParams = params;
 
 		loading = true;
-		api.photos.list({
-			...readListFilterParams($page.url.searchParams),
-			sort,
-			page: currentPage,
-			page_size: PAGE_SIZE,
-		}, controller.signal).then(data => {
+		fetchUpTo(params, want, controller.signal).then(data => {
 			if (controller.signal.aborted) return;
 			photos = data.items;
 			total = data.total;
+			nextCursor = data.cursor;
 			loading = false;
 			statusCountStore.set(`${total.toLocaleString()} items`);
 
@@ -126,13 +153,8 @@
 		else if (referrer === 'review') goto('/review');
 	}
 
-	const totalPages = $derived(Math.ceil(total / PAGE_SIZE));
-
-	function setPage(p: number) {
-		const u = new URL($page.url);
-		u.searchParams.set('page', String(p));
-		goto(u.toString());
-	}
+	// The viewer steps past the last loaded photo too.
+	$effect(() => { if (lightbox.selectedIdx >= 0 && lightbox.selectedIdx >= photos.length - 3) loadMore(); });
 
 	async function runBatchDetect() {
 		if (selectedIds.size === 0) return;
@@ -838,7 +860,7 @@
 		if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')) {
 			e.preventDefault();
 			selectedIds = new Set(photos.map(p => p.id));
-			flashGridMsg(`Selected ${photos.length}`);
+			flashGridMsg(`Selected ${photos.length}${photos.length < total ? ` (loaded so far of ${total.toLocaleString()}; scroll on for more)` : ''}`);
 			return;
 		}
 		if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -1100,18 +1122,30 @@
 					<option value="taken_at_asc">Oldest first</option>
 					<option value="rating_desc">Highest rated</option>
 					<option value="filename_asc">Filename A–Z</option>
-					<option value="type_asc">File type (JPG first)</option>
+					<option value="size_desc">Largest first</option>
 					<option value="imported_at_desc">Recently imported</option>
 				</select>
+				<!-- Show these file types (untick RAW to see only the finished pictures); kept across albums -->
+				<div class="flex items-center gap-2 text-xs text-zinc-400" title="File types to show">
+					{#each FILE_TYPES as t (t.id)}
+						<label class="flex items-center gap-1 cursor-pointer select-none hover:text-zinc-200" title={t.title}>
+							<input type="checkbox" class="accent-amber-500"
+								checked={!$hiddenTypesStore.includes(t.id)}
+								onchange={(e) => hiddenTypesStore.update(h => e.currentTarget.checked ? h.filter(x => x !== t.id) : [...h, t.id])} />
+							{t.label}
+						</label>
+					{/each}
+				</div>
 			</div>
 		</div>
 
 		{#if mapMode}
 			<MapView albumPath={albumPath || undefined} tagId={tagIdParam} />
 		{:else}
-			<!-- Grid -->
-			<div class="flex-1 overflow-hidden">
-				{#if loading}
+			<!-- Grid (dimmed while a new list loads over it) -->
+			<div class="flex-1 overflow-hidden transition-opacity {loading && photos.length ? 'opacity-60' : ''}">
+				<!-- A reload (the library changed) keeps the grid and your place; the spinner is for an empty view. -->
+				{#if loading && photos.length === 0}
 					<div class="flex items-center justify-center h-40 text-zinc-500 text-sm gap-2">
 						<div class="w-5 h-5 border-2 border-zinc-700 border-t-amber-400 rounded-full animate-spin"></div>
 						Loading…
@@ -1119,7 +1153,7 @@
 				{:else if photos.length === 0}
 					<div class="flex items-center justify-center h-40 text-zinc-500 text-sm">No photos found</div>
 				{:else}
-					<PhotoGrid {photos} onSelect={openPhoto} onContext={openMenu} bind:selectedIds={selectedIds} />
+					<PhotoGrid {photos} onSelect={openPhoto} onContext={openMenu} onNearEnd={loadMore} bind:selectedIds={selectedIds} />
 					{#if gridKeyMsg}
 						<div class="absolute bottom-4 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 text-xs text-zinc-100 shadow-lg pointer-events-none">
 							{gridKeyMsg}
@@ -1128,22 +1162,6 @@
 				{/if}
 			</div>
 
-			<!-- Pagination -->
-			{#if totalPages > 1}
-				<div class="shrink-0 flex items-center justify-center gap-3 px-4 py-2 border-t border-zinc-800 text-sm">
-					<button
-						class="p-1 rounded hover:bg-zinc-800 text-zinc-400 disabled:opacity-30"
-						disabled={currentPage <= 1}
-						onclick={() => setPage(currentPage - 1)}
-					><ChevronLeft size={16} /></button>
-					<span class="text-zinc-400 text-xs">Page {currentPage} / {totalPages}</span>
-					<button
-						class="p-1 rounded hover:bg-zinc-800 text-zinc-400 disabled:opacity-30"
-						disabled={currentPage >= totalPages}
-						onclick={() => setPage(currentPage + 1)}
-					><ChevronRight size={16} /></button>
-				</div>
-			{/if}
 		{/if}
 	</div><!-- end center column -->
 

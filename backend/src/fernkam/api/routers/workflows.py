@@ -137,14 +137,21 @@ async def _run_in_thread(task_id: str, fn, **kwargs) -> None:
     from fernkam.task_manager import task_manager
 
     loop = asyncio.get_event_loop()
+    started = await task_manager.get_task(task_id)
+    title = started.message.rstrip("…. ") if started else "Workflow"
     try:
         output = await loop.run_in_executor(None, lambda: _capture_run(fn, **kwargs))
+        from fernkam.api.routers.sync.library import bump_library_version
+        bump_library_version()   # workflows move, stack and tag files: open views reload
         lines = [l for l in output.splitlines() if l]
         failed = any("ERROR:" in l for l in lines)
+        # "<what ran>: <its last real line> (<time>)", not just "Process took: 2.2s"
+        took = next((l.split(":", 1)[1].strip() for l in reversed(lines) if l.startswith("Process took:")), "")
+        last = next((l.strip() for l in reversed(lines) if not l.startswith("Process took:")), "done")
         await task_manager.update_task(
             task_id,
             status="failed" if failed else "completed",
-            message=lines[-1] if lines else "Done",
+            message=f"{title}: {last}" + (f" ({took})" if took else ""),
             progress={"lines": lines},
         )
     except Exception as exc:
@@ -291,10 +298,41 @@ async def run_portfolio_keywords(req: PortfolioKeywordsRequest) -> dict:
     task_id = await task_manager.create_task(
         "workflow_portfolio_keywords", f"{'Preview: ' if req.dry_run else ''}Portfolio keywords and tags: {'; '.join(paths)}")
     spawn(
-        _run_in_thread(task_id, portfolio_keywords.run, paths=paths, dry_run=req.dry_run),
+        _run_in_thread(task_id, portfolio_keywords.run, paths=paths, dry_run=True) if req.dry_run
+        else keywords_then_write(task_id, paths),
         name=f"fernkam-workflow-{task_id}",
     )
     return {"task_id": task_id, "status": "started"}
+
+
+async def keywords_then_write(task_id: str, paths: list[str]) -> None:
+    """Portfolio keywords and tags on these folders, then what it changed under them written into
+    the files, as DB → Files would (its own task in Tasks), so nothing is left for a manual write.
+    The run marks what it changes; the write is here, not in the workflow, because the workflow's
+    thread has its own event loop and the write uses the app's database pool."""
+    from pathlib import Path
+
+    from sqlalchemy import text
+
+    from fernkam.api.routers.sync.metadata import write_metadata_all
+    from fernkam.config import get_settings
+    from fernkam.db.session import async_session_factory
+    from fernkam.workflows import portfolio_keywords
+
+    await _run_in_thread(task_id, portfolio_keywords.run, paths=paths, dry_run=False)
+    lib = Path(get_settings().library_root).resolve()
+    rel = []
+    for p in paths:
+        try:
+            rel.append(Path(p.strip().strip('"')).resolve().relative_to(lib).as_posix().lower())
+        except ValueError:
+            continue   # the workflow refused it too
+    async with async_session_factory() as db:
+        ids = (await db.execute(text("""SELECT id FROM photos WHERE status = 1 AND file_sync_dirty
+            AND (lower(album_path) = ANY(:a) OR lower(album_path) LIKE ANY(:like))"""),
+            {"a": rel, "like": ["%" if r == "." else f"{r}/%" for r in rel]})).scalars().all()
+        if ids:
+            await write_metadata_all(db, dirty_only=True, album_path=None, photo_ids=list(ids), batch_size=200, concurrency=1)
 
 
 @router.get("/task/{task_id}")

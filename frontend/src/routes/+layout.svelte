@@ -1,10 +1,10 @@
 ﻿<script lang="ts">
-	import { ask } from '$lib/dialog.svelte';
+	import { ask, toast } from '$lib/dialog.svelte';
 	import AppDialog from '$lib/components/AppDialog.svelte';
 import '../app.css';
 import { page } from '$app/stores';
 import { Images, Tag, Users, FolderOpen, Search, Activity, MapPin, RefreshCw, Power, ScanFace, ZoomIn, Bug, Workflow, Bookmark, Copy, CalendarDays, CalendarClock, Layers, Star, Wrench, Settings, ChevronDown, Database,
-	Sparkles, FileDiff, Tags
+	Sparkles, FileDiff, Tags, FolderInput
 } from '@lucide/svelte';
 import { onMount, onDestroy } from 'svelte';
 import { thumbSizeStore, statusCountStore, libraryVersionStore } from '$lib/stores';
@@ -21,16 +21,21 @@ let taskInterval: ReturnType<typeof setInterval>;
 // Files edited outside fernKam since the user last looked (see /outside-changes).
 let outsideChanges = $state(0);
 let pollCount = 0;
+let lastPoll: string | null = null;   // the server's clock at the last task poll
 
 async function pollTasks() {
 	try {
-		const res = await fetch('/api/sync/tasks?running_only=1');
+		const res = await fetch(`/api/sync/tasks?running_only=1${lastPoll ? `&ended_since=${encodeURIComponent(lastPoll)}` : ''}`);
 		if (!res.ok) return;
 		const data = await res.json();
 		const running = data.tasks ?? [];
 		if (typeof data.library_version === 'number') libraryVersionStore.set(data.library_version);
 		taskRunning = running.length > 0;
 		taskMessage = running.length > 0 ? running[0].message : 'No active process';
+		// Tasks that ended since the last poll (even ones too quick to see running): a toast that fades.
+		for (const t of data.ended ?? [])
+			toast(`${t.status === 'cancelled' ? 'Cancelled: ' : ''}${t.message}`, t.status === 'failed' ? 'danger' : 'default');
+		lastPoll = data.now ?? lastPoll;
 	} catch { /* ignore */ }
 	// Every 5th tick (15 s), or right after a task finishes, which is when new
 	// outside edits get detected.
@@ -120,6 +125,7 @@ const toolsItems = [
 	{ href: '/date-inference', label: 'Date Inference', icon: CalendarClock },
 	{ href: '/stacks', label: 'Stacks', icon: Layers },
 	{ href: '/workflows', label: 'Workflows', icon: Workflow },
+	{ href: '/file-shoots', label: 'File Shoots', icon: FolderInput },
 	{ href: '/outside-changes', label: 'Changed Outside fernKam', icon: FileDiff },
 	{ href: '/tasks', label: 'Tasks', icon: RefreshCw },
 	{ href: '/logs', label: 'Logs', icon: Bug },
@@ -156,8 +162,8 @@ function isActive(item: typeof navItems[0]) {
 	<!-- Slim nav rail -->
 	<aside class="w-14 shrink-0 bg-zinc-900 border-r border-zinc-800 flex flex-col items-center py-2 gap-0.5 z-10">
 		<!-- Logo -->
-		<a href="/" class="w-10 h-10 flex items-center justify-center mb-1 text-amber-400 font-bold text-sm tracking-tight hover:text-amber-300 transition-colors" title="fernKam">
-			fK
+		<a href="/" class="w-10 h-10 flex items-center justify-center mb-1 hover:opacity-80 transition-opacity" title="fernKam">
+			<img src="/favicon.svg" alt="fernKam" class="w-8 h-8" />
 		</a>
 
 		<!-- Nav icons -->

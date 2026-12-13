@@ -8,16 +8,16 @@
 }
 
 body {
-  background-color: #09090b;
-  color: #f4f4f5;
+  background-color: var(--color-zinc-950);
+  color: var(--color-zinc-100);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
 ::-webkit-scrollbar { width: 6px; height: 6px; }
-::-webkit-scrollbar-track { background-color: #18181b; }
-::-webkit-scrollbar-thumb { background-color: #3f3f46; border-radius: 9999px; }
-::-webkit-scrollbar-thumb:hover { background-color: #71717a; }
+::-webkit-scrollbar-track { background-color: var(--color-zinc-900); }
+::-webkit-scrollbar-thumb { background-color: var(--color-zinc-700); border-radius: 9999px; }
+::-webkit-scrollbar-thumb:hover { background-color: var(--color-zinc-500); }
 
 /* ── Sizing scale ────────────────────────────────────────────────────────
    Keep new UI on these steps so controls stay visually consistent. Audited
@@ -159,4 +159,135 @@ body {
   --color-amber-700: oklch(55.3% 0.195 38.402);
   --color-amber-800: oklch(47% 0.157 37.304);
   --color-amber-900: oklch(40.8% 0.123 38.172);
+}
+
+/* ── Background tints (Settings › Color profile) ─────────────────────────
+   The app's greys are Tailwind's zinc-* scale, so these 11 variables per data-surface
+   retint every panel, border and text color, as data-theme does for the accent.
+   Same lightness steps as zinc; light ones run the scale backwards (950 = the page). */
+
+[data-surface="slate"] {
+  --color-zinc-50: oklch(98.5% 0.009 255);
+  --color-zinc-100: oklch(96.7% 0.009 255);
+  --color-zinc-200: oklch(92% 0.009 255);
+  --color-zinc-300: oklch(87.1% 0.022 255);
+  --color-zinc-400: oklch(70.5% 0.022 255);
+  --color-zinc-500: oklch(55.2% 0.022 255);
+  --color-zinc-600: oklch(44.2% 0.022 255);
+  --color-zinc-700: oklch(37% 0.022 255);
+  --color-zinc-800: oklch(27.4% 0.022 255);
+  --color-zinc-900: oklch(21% 0.022 255);
+  --color-zinc-950: oklch(14.1% 0.022 255);
+}
+
+[data-surface="stone"] {
+  --color-zinc-50: oklch(98.5% 0.003 60);
+  --color-zinc-100: oklch(96.7% 0.003 60);
+  --color-zinc-200: oklch(92% 0.003 60);
+  --color-zinc-300: oklch(87.1% 0.008 60);
+  --color-zinc-400: oklch(70.5% 0.008 60);
+  --color-zinc-500: oklch(55.2% 0.008 60);
+  --color-zinc-600: oklch(44.2% 0.008 60);
+  --color-zinc-700: oklch(37% 0.008 60);
+  --color-zinc-800: oklch(27.4% 0.008 60);
+  --color-zinc-900: oklch(21% 0.008 60);
+  --color-zinc-950: oklch(14.1% 0.008 60);
+}
+
+[data-surface="midnight"] {
+  --color-zinc-50: oklch(98.5% 0.018 265);
+  --color-zinc-100: oklch(96.7% 0.018 265);
+  --color-zinc-200: oklch(92% 0.018 265);
+  --color-zinc-300: oklch(87.1% 0.045 265);
+  --color-zinc-400: oklch(70.5% 0.045 265);
+  --color-zinc-500: oklch(55.2% 0.045 265);
+  --color-zinc-600: oklch(44.2% 0.045 265);
+  --color-zinc-700: oklch(37% 0.045 265);
+  --color-zinc-800: oklch(24% 0.045 265);
+  --color-zinc-900: oklch(17% 0.045 265);
+  --color-zinc-950: oklch(11% 0.045 265);
+}
+
+[data-surface="moss"] {
+  --color-zinc-50: oklch(98.5% 0.009 150);
+  --color-zinc-100: oklch(96.7% 0.009 150);
+  --color-zinc-200: oklch(92% 0.009 150);
+  --color-zinc-300: oklch(87.1% 0.022 150);
+  --color-zinc-400: oklch(70.5% 0.022 150);
+  --color-zinc-500: oklch(55.2% 0.022 150);
+  --color-zinc-600: oklch(44.2% 0.022 150);
+  --color-zinc-700: oklch(37% 0.022 150);
+  --color-zinc-800: oklch(27.4% 0.022 150);
+  --color-zinc-900: oklch(21% 0.022 150);
+  --color-zinc-950: oklch(14.1% 0.022 150);
+}
+
+[data-surface="espresso"] {
+  --color-zinc-50: oklch(98.5% 0.010 50);
+  --color-zinc-100: oklch(96.7% 0.010 50);
+  --color-zinc-200: oklch(92% 0.010 50);
+  --color-zinc-300: oklch(87.1% 0.026 50);
+  --color-zinc-400: oklch(70.5% 0.026 50);
+  --color-zinc-500: oklch(55.2% 0.026 50);
+  --color-zinc-600: oklch(44.2% 0.026 50);
+  --color-zinc-700: oklch(37% 0.026 50);
+  --color-zinc-800: oklch(27.4% 0.026 50);
+  --color-zinc-900: oklch(21% 0.026 50);
+  --color-zinc-950: oklch(14.1% 0.026 50);
+}
+
+[data-surface="plum"] {
+  --color-zinc-50: oklch(98.5% 0.013 320);
+  --color-zinc-100: oklch(96.7% 0.013 320);
+  --color-zinc-200: oklch(92% 0.013 320);
+  --color-zinc-300: oklch(87.1% 0.032 320);
+  --color-zinc-400: oklch(70.5% 0.032 320);
+  --color-zinc-500: oklch(55.2% 0.032 320);
+  --color-zinc-600: oklch(44.2% 0.032 320);
+  --color-zinc-700: oklch(37% 0.032 320);
+  --color-zinc-800: oklch(27.4% 0.032 320);
+  --color-zinc-900: oklch(21% 0.032 320);
+  --color-zinc-950: oklch(14.1% 0.032 320);
+}
+
+[data-surface="oled"] {
+  --color-zinc-50: oklch(98.5% 0.000 285);
+  --color-zinc-100: oklch(96.7% 0.000 285);
+  --color-zinc-200: oklch(92% 0.000 285);
+  --color-zinc-300: oklch(87.1% 0.000 285);
+  --color-zinc-400: oklch(70.5% 0.000 285);
+  --color-zinc-500: oklch(55.2% 0.000 285);
+  --color-zinc-600: oklch(44.2% 0.000 285);
+  --color-zinc-700: oklch(37% 0.000 285);
+  --color-zinc-800: oklch(22% 0.000 285);
+  --color-zinc-900: oklch(13% 0.000 285);
+  --color-zinc-950: oklch(0% 0.000 285);
+}
+
+[data-surface="paper"] {
+  --color-zinc-50: oklch(14.1% 0.005 285);
+  --color-zinc-100: oklch(21% 0.005 285);
+  --color-zinc-200: oklch(27.4% 0.005 285);
+  --color-zinc-300: oklch(37% 0.005 285);
+  --color-zinc-400: oklch(44.2% 0.005 285);
+  --color-zinc-500: oklch(55.2% 0.005 285);
+  --color-zinc-600: oklch(70.5% 0.005 285);
+  --color-zinc-700: oklch(87.1% 0.005 285);
+  --color-zinc-800: oklch(92% 0.002 285);
+  --color-zinc-900: oklch(96.7% 0.002 285);
+  --color-zinc-950: oklch(98.5% 0.002 285);
+}
+
+[data-surface="cream"] {
+  --color-zinc-50: oklch(14.1% 0.020 80);
+  --color-zinc-100: oklch(21% 0.020 80);
+  --color-zinc-200: oklch(27.4% 0.020 80);
+  --color-zinc-300: oklch(37% 0.020 80);
+  --color-zinc-400: oklch(44.2% 0.020 80);
+  --color-zinc-500: oklch(55.2% 0.020 80);
+  --color-zinc-600: oklch(70.5% 0.020 80);
+  --color-zinc-700: oklch(87.1% 0.020 80);
+  --color-zinc-800: oklch(92% 0.008 80);
+  --color-zinc-900: oklch(96.7% 0.008 80);
+  --color-zinc-950: oklch(98.5% 0.008 80);
 }

@@ -519,6 +519,9 @@ async def auto_clean_apply() -> dict:
                     progress={"done": deleted + errors, "total": total,
                               "deleted": deleted, "errors": errors, "freed_bytes": freed_bytes},
                 )
+                if deleted:
+                    from fernkam.api.routers.sync.library import bump_library_version
+                    bump_library_version()
         except Exception as exc:
             logger.exception("auto-clean task failed")
             await task_manager.update_task(task_id, status="failed", message=str(exc))

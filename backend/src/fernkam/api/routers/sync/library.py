@@ -54,10 +54,16 @@ async def scan_library(db: DB, request: ScanLibraryRequest) -> dict:
     return {"status": "running", "message": "Scan started in background", "task_id": task_id}
 
 
-# Bumped whenever a scan adds, removes, moves or refreshes photos. The status
-# bar's task poll carries it, and the Photos grid and album tree reload when it
-# changes, so a new folder shows up without a manual refresh.
+# Bumped whenever a scan adds, removes, moves or refreshes photos, and when filing, a
+# workflow or duplicate clean-up moves files. The status bar's task poll carries it, and
+# the Photos grid and album tree reload when it changes, so a new folder shows up
+# without a manual refresh.
 library_version = 0
+
+
+def bump_library_version() -> None:
+    global library_version
+    library_version += 1
 
 async def start_library_scan(custom_path: Optional[str] = None, label: Optional[str] = None) -> str:
     """Start a library scan as a background task and return its task id.
@@ -251,8 +257,7 @@ async def start_library_scan(custom_path: Optional[str] = None, label: Optional[
                              f"{face_count} faces detected{warnings}"),
                     progress={**stats, "faces_detected": face_count, "total_s": round(t_total, 1)})
                 if added or deleted or stats.get("moved") or stats.get("updated"):
-                    global library_version
-                    library_version += 1
+                    bump_library_version()
             except ScanCancelled:
                 await bg_db.rollback()
                 print("[SCAN-LIBRARY] Cancelled", flush=True)

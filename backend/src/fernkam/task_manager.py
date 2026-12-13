@@ -270,19 +270,21 @@ class TaskManager:
         except Exception:
             return list(self._cache.values())
 
-    async def get_running_tasks(self) -> list[Task]:
-        """Return running tasks from DB."""
+    async def get_running_tasks(self, ended_since: Optional[datetime] = None) -> list[Task]:
+        """Return running tasks from DB, and with ended_since those that ended after it."""
         from fernkam.db.models.tasks import BackgroundTask
-        from sqlalchemy import select
+        from sqlalchemy import or_, select
 
+        cond = BackgroundTask.status == "running"
+        if ended_since:
+            cond = or_(cond, BackgroundTask.completed_at > ended_since)
         try:
             async with await self._db_session() as db:
-                rows = (await db.execute(
-                    select(BackgroundTask).where(BackgroundTask.status == "running")
-                )).scalars().all()
+                rows = (await db.execute(select(BackgroundTask).where(cond))).scalars().all()
                 return [self._to_task(r) for r in rows]
         except Exception:
-            return [t for t in self._cache.values() if t.status == "running"]
+            return [t for t in self._cache.values() if t.status == "running"
+                    or (ended_since and t.completed_at and t.completed_at > ended_since)]
 
     async def cancel_stale_tasks(self) -> int:
         """Mark all running tasks as cancelled (call once at startup).

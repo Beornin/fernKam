@@ -93,6 +93,8 @@ class PhotoDetail(PhotoSummary):
     orientation: Optional[int]
     exif: Optional[dict[str, Any]]
     research: Optional[dict[str, Any]] = None   # research words + Darwin Core (Portfolio keywords and tags)
+    # Its species tags' GBIF facts: [{tag, taxon_key, iucn, introduced}] (species_status, tag_species).
+    gbif: list[dict[str, Any]] = []
     camera: Optional[CameraOut]
     lens: Optional[LensOut]
     tags: list[TagOut] = []

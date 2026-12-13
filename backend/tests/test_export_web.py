@@ -79,3 +79,10 @@ def test_species_folder():
     assert species_folder("Lib/SORT/mixed", "Lib") is None
     assert species_folder("Top (Latin name)/Birds/Osprey", "Top (Latin name)/Birds") is None   # never above the folder picked
     assert species_folder(w + "/dng", w) == w                                                   # a species folder picked itself
+    assert species_folder("Portfolio/Birds/Tricolored Heron (Egretta tricolor)", "") == "Portfolio/Birds/Tricolored Heron (Egretta tricolor)"
+
+
+def test_same_line():
+    from fernkam.workflows.portfolio_keywords import same_line
+    assert same_line("Ardea alba", "ardea alba egretta") and same_line("sylvilagus aquaticus", "Sylvilagus sp.")
+    assert not same_line("egretta caerulea", "egretta tricolor") and not same_line("ardea alba", "ardea albus")

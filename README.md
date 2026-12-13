@@ -56,6 +56,10 @@ database and to your files.
   A species panel suggests what each photo shows from the photos you've already identified
   (BioCLIP 2), **T** marks a photo *To do*, and **File into species folders** moves each shot,
   with its RAW and edits, into `Portfolio/<group>/<Common (Latin)>/`.
+- **File shoots** (Tools menu): every shoot waiting in `AA_RAW`, each shot's species guessed
+  from your identified photos, with the folder it would go to. Fix what's wrong, approve the
+  rest, and only then does anything move. Filed folders then get their GBIF, Status and camera
+  tags, research words and Refs, and the files are written.
 - **Library tools**: exact (SHA-256) duplicate finder with folder-priority auto-clean, RAW+JPEG
   stacks, date inference for undated photos, reverse geocoding (offline), and pipeline
   workflows (remove unkept RAWs, sort a shoot by date, move stray RAWs into `RAW/`, sync tags
@@ -199,8 +203,8 @@ A good first session, once the first scan is done:
    **Maintenance → DB → Files**. Other programs then see the same tags, ratings and faces.
 5. **A new shoot** (optional; the [library layout](#library-layout-optional) below): copy the
    card into `AA_RAW/<shoot>/`, open it and press **Cull**, then **Workflows → Remove Non-Keep
-   RAW**, and file the keepers into species folders from Cull mode, or move them by date with
-   **Sort by Date**.
+   RAW**, and file the keepers into species folders with **File shoots** (or from Cull mode),
+   or move them by date with **Sort by Date**.
 
 Everything that moves or deletes files previews first and asks before applying; deleting
 means the Recycle Bin. Long jobs run in the background: the status bar and **Tasks** show

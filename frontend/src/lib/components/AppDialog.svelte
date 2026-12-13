@@ -1,7 +1,7 @@
 <script lang="ts">
 	/** Renders the dialog queue. Mounted once in the root layout. */
-	import { dialogQueue, settle } from '$lib/dialog.svelte';
-	import { AlertTriangle, Info } from '@lucide/svelte';
+	import { dialogQueue, dismissToast, settle, toasts } from '$lib/dialog.svelte';
+	import { AlertTriangle, Check, Info } from '@lucide/svelte';
 
 	const current = $derived(dialogQueue[0] ?? null);
 
@@ -59,3 +59,15 @@
 		</div>
 	</div>
 {/if}
+
+<!-- Toasts: bottom right, above the status bar; click one to dismiss it early. -->
+<div class="fixed bottom-10 right-4 z-[90] flex flex-col items-end gap-2 pointer-events-none" aria-live="polite">
+	{#each toasts as t (t.id)}
+		<button onclick={() => dismissToast(t.id)}
+			class="pointer-events-auto max-w-sm text-left flex gap-2 items-start px-3 py-2 rounded-lg shadow-xl border text-xs
+				{t.tone === 'danger' ? 'bg-zinc-900 border-amber-700 text-zinc-100' : 'bg-zinc-900 border-zinc-700 text-zinc-200'}">
+			{#if t.tone === 'danger'}<AlertTriangle size={14} class="text-amber-400 shrink-0 mt-px" />{:else}<Check size={14} class="text-emerald-400 shrink-0 mt-px" />{/if}
+			<span class="whitespace-pre-line break-words min-w-0">{t.message}</span>
+		</button>
+	{/each}
+</div>

@@ -5,6 +5,7 @@
 	import { formatBytes, formatShutter, formatAperture } from '$lib/format';
 	import { detailVersion } from '$lib/stores';
 	import { untrack } from 'svelte';
+	import ScientificInfo from './ScientificInfo.svelte';
 
 	let { photoId, onClose }: {
 		photoId: number | null;
@@ -158,27 +159,6 @@
 					</div>
 				{/if}
 
-				<!-- Research words and Darwin Core (Workflows > Portfolio keywords and tags) -->
-				{#if detail.research?.keywords?.length || Object.keys(detail.research?.dwc ?? {}).length}
-					<div class="px-3 py-2 border-b border-zinc-800">
-						<p class="text-[10px] text-zinc-500 uppercase tracking-wider mb-1.5">Research</p>
-						{#if Object.keys(detail.research?.dwc ?? {}).length}
-							<table class="w-full text-xs text-zinc-400 mb-1.5">
-								<tbody>
-									{#each Object.entries(detail.research?.dwc ?? {}) as [k, v] (k)}
-										<tr><td class="text-zinc-600 py-0.5 pr-3 w-1/2">{k.replace(/^(Taxon|DC)/, '').replace(/([a-z])([A-Z])/g, '$1 $2')}</td><td class="text-zinc-300 break-words">{v}</td></tr>
-									{/each}
-								</tbody>
-							</table>
-						{/if}
-						<div class="flex flex-wrap gap-1">
-							{#each detail.research?.keywords ?? [] as k (k)}
-								<span class="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">{k}</span>
-							{/each}
-						</div>
-					</div>
-				{/if}
-
 				<!-- File info -->
 				<div class="px-3 py-2 border-b border-zinc-800">
 					<p class="text-[10px] text-zinc-500 uppercase tracking-wider mb-1.5">File</p>
@@ -264,6 +244,8 @@
 						</div>
 					{/if}
 				</div>
+
+				<ScientificInfo {detail} class="px-3 py-2 border-t border-zinc-800" />
 
 				{#if detail.faces.length > 0}
 					<div class="px-3 py-2 border-t border-zinc-800">

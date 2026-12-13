@@ -28,7 +28,7 @@ from sqlalchemy import Select, and_, bindparam, case, exists, func, or_, select,
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fernkam.db.models.photos import Camera, Face, Lens, Photo, PhotoTag, Tag
-from fernkam.media_types import PICTURE_EXTENSIONS, RAW_EXTENSIONS
+from fernkam.media_types import PICTURE_EXTENSIONS, RAW_EXTENSIONS, VIDEO_EXTENSIONS
 
 # ── Count cache: short-TTL in-process cache keyed by filter signature ──
 _COUNT_CACHE: dict[str, tuple[int, float]] = {}
@@ -85,6 +85,7 @@ class PhotoFilters:
     date_from: Optional[date] = None
     date_to: Optional[date] = None
     country_code: Optional[str] = None
+    hide_types: Optional[str] = None   # comma list of TYPE_GROUPS keys, e.g. "raw,video"
 
 
 # Whitelisted sort expressions (keyed by the API `sort` string).
@@ -96,26 +97,23 @@ class PhotoFilters:
 # and cursor pages skip or repeat photos — measured on 3,000 rows, the
 # rating_desc cursor missed 2,074 of them. It also lets taken_at_desc use the
 # (taken_at DESC NULLS LAST, id DESC) index built for exactly this.
-# "File type" sort: finished pictures first (JPG, TIFF, other pictures), then RAW, then video.
-_TYPE_GROUPS = ({".jpg", ".jpeg"}, {".tif", ".tiff"}, PICTURE_EXTENSIONS, RAW_EXTENSIONS)
-
-
-def type_rank(filename: str) -> int:
-    """A file's place in the File type sort (the same order as _TYPE_RANK_SQL)."""
-    ext = PurePath(filename).suffix.lower()
-    return next((i for i, g in enumerate(_TYPE_GROUPS) if ext in g), len(_TYPE_GROUPS))
-
-
+# File types the grid can hide (the photos toolbar's Show checkboxes).
+TYPE_GROUPS = {
+    "jpg": frozenset({".jpg", ".jpeg"}),
+    "raw": RAW_EXTENSIONS,
+    "tiff": frozenset({".tif", ".tiff"}),
+    "other": PICTURE_EXTENSIONS - {".jpg", ".jpeg", ".tif", ".tiff"},
+    "video": VIDEO_EXTENSIONS,
+}
 _EXT_SQL = func.lower(func.substring(Photo.filename, r"(\.[^.]+)$"))
-_TYPE_RANK_SQL = case(*((_EXT_SQL.in_(sorted(g)), i) for i, g in enumerate(_TYPE_GROUPS)), else_=len(_TYPE_GROUPS))
 
 SORT_OPTIONS = {
-    "type_asc": (_TYPE_RANK_SQL, Photo.filename.asc(), Photo.id.asc()),
     "taken_at_desc": (Photo.taken_at.desc().nulls_last(), Photo.id.desc()),
     "taken_at_asc": (Photo.taken_at.asc().nulls_last(), Photo.id.asc()),
     "rating_desc": (Photo.rating.desc(), Photo.id.desc()),
     "filename_asc": (Photo.filename.asc(), Photo.id.asc()),
     "imported_at_desc": (Photo.imported_at.desc().nulls_last(), Photo.id.desc()),
+    "size_desc": (Photo.file_size.desc().nulls_last(), Photo.id.desc()),
 }
 DEFAULT_SORT = SORT_OPTIONS["taken_at_desc"]
 
@@ -230,6 +228,10 @@ async def build_photo_query(f: PhotoFilters, db: AsyncSession) -> Select:
     if f.search:
         q = q.where(_search_clause(f.search.strip()))
 
+    hidden = set().union(*(TYPE_GROUPS.get(g.strip(), ()) for g in (f.hide_types or "").split(",")))
+    if hidden:
+        q = q.where(or_(_EXT_SQL.is_(None), _EXT_SQL.not_in(sorted(hidden))))
+
     # Sargable date range: taken_at >= start, taken_at < end_exclusive.
     if f.date_from:
         start = datetime.combine(f.date_from, time.min, tzinfo=timezone.utc)
@@ -253,7 +255,7 @@ def encode_cursor(photo: Photo, sort: str) -> str:
     ta = photo.taken_at.isoformat() if photo.taken_at else None
     ia = photo.imported_at.isoformat() if photo.imported_at else None
     data: dict = {"s": sort, "id": photo.id, "ta": ta, "ia": ia,
-                  "r": photo.rating, "fn": photo.filename}
+                  "r": photo.rating, "fn": photo.filename, "sz": photo.file_size}
     return base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode()).decode()
 
 
@@ -323,8 +325,14 @@ def apply_cursor(q: Select, cursor: str) -> Select:
             and_(Photo.filename == fn, Photo.id > cid),
         ))
 
-    elif sort == "type_asc":
-        fn = d.get("fn", "")
-        return q.where(tuple_(_TYPE_RANK_SQL, Photo.filename, Photo.id) > tuple_(type_rank(fn), fn, cid))
+    elif sort == "size_desc":  # NULLs last
+        sz = d.get("sz")
+        if sz is not None:
+            return q.where(or_(
+                Photo.file_size < sz,
+                and_(Photo.file_size == sz, Photo.id < cid),
+                Photo.file_size.is_(None),
+            ))
+        return q.where(Photo.file_size.is_(None), Photo.id < cid)
 
     return q

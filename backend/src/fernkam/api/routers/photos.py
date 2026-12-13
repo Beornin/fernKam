@@ -18,7 +18,7 @@ from fernkam.api.deps import DB
 from fernkam.api.schemas import BatchDetectResult, FaceOut, PhotoDetail, PhotoPage, PhotoSummary, PhotoUpdate
 from fernkam.db.models.photos import Face, Photo, PhotoTag
 from fernkam.services.photo_query import in_album
-from fernkam.services.photo_query import PhotoFilters, apply_cursor, apply_sort, build_photo_query, count_photos, encode_cursor
+from fernkam.services.photo_query import SORT_OPTIONS, PhotoFilters, apply_cursor, apply_sort, build_photo_query, count_photos, encode_cursor
 
 router = APIRouter()
 
@@ -61,6 +61,7 @@ async def list_photos(
     date_from: Optional[date] = Query(None),
     date_to: Optional[date] = Query(None),
     country_code: Optional[str] = Query(None),
+    hide_types: Optional[str] = Query(None, description="File types to leave out, e.g. raw,video"),
     sort: str = Query("taken_at_desc"),
     page: int = Query(1, ge=1),
     page_size: int = Query(200, ge=1, le=2000),
@@ -71,8 +72,10 @@ async def list_photos(
         rating_min=rating_min, color_label=color_label, media_type=media_type,
         camera_id=camera_id, lens_id=lens_id, has_gps=has_gps,
         has_faces=has_faces, unnamed_faces=unnamed_faces, no_date=no_date, search=search,
-        date_from=date_from, date_to=date_to, country_code=country_code,
+        date_from=date_from, date_to=date_to, country_code=country_code, hide_types=hide_types,
     )
+    if sort not in SORT_OPTIONS:   # an old link's sort: the default, and a cursor that matches it
+        sort = "taken_at_desc"
     base_q = await build_photo_query(filters, db)
     q = apply_sort(base_q, sort)
 
@@ -220,6 +223,16 @@ async def get_photo(photo_id: int, db: DB) -> PhotoDetail:
                                  if pt.tag and pt.verified_at is None and not pt.tag.is_person and not pt.tag.is_fact]
     from fernkam.api.routers.faces._helpers import _make_face_out
     detail.faces = [_make_face_out(f) for f in row.faces]   # with the suggestion's match score
+    from fernkam.species_status import IUCN
+    detail.gbif = [
+        {"tag": r.name, "taxon_key": r.key, "introduced": r.introduced,
+         "iucn": IUCN.get(r.iucn) or {"LC": "IUCN Least Concern", "DD": "IUCN Data Deficient"}.get(r.iucn, r.iucn)}
+        for r in (await db.execute(text("""
+            SELECT t.name, coalesce(ts.taxon_key, s.taxon_key) AS key, s.iucn, coalesce(s.introduced_us, false) AS introduced
+            FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id
+            LEFT JOIN species_status s ON s.tag_id = t.id LEFT JOIN tag_species ts ON ts.tag_id = t.id
+            WHERE pt.photo_id = :p AND (ts.taxon_key IS NOT NULL OR s.taxon_key IS NOT NULL OR s.iucn IS NOT NULL)
+            ORDER BY t.name"""), {"p": photo_id})).all()]
     return detail
 
 

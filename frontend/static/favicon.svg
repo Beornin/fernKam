@@ -1,18 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <!-- Background -->
-  <rect width="32" height="32" rx="7" fill="#1c1917"/>
-  <!-- Camera body -->
-  <rect x="4" y="11" width="24" height="16" rx="2.5" fill="#d97706"/>
-  <!-- Viewfinder hump -->
-  <path d="M12 11 L12 8 Q12 7 13 7 L19 7 Q20 7 20 8 L20 11 Z" fill="#d97706"/>
-  <!-- Lens outer (dark ring) -->
-  <circle cx="16" cy="19" r="5.5" fill="#78350f"/>
-  <!-- Lens mid (amber) -->
-  <circle cx="16" cy="19" r="4" fill="#fbbf24"/>
-  <!-- Lens inner (dark pupil) -->
-  <circle cx="16" cy="19" r="2.2" fill="#1c1917"/>
-  <!-- Lens reflection -->
-  <circle cx="14.8" cy="17.8" r="0.7" fill="#fde68a" opacity="0.8"/>
-  <!-- Flash indicator -->
-  <rect x="5.5" y="13" width="3" height="2" rx="1" fill="#78350f"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- fernKam: a fern frond, its tip still uncurling, in autofocus brackets (scripts/generate_icon.py draws the same) -->
+  <rect width="64" height="64" rx="14" fill="#0d1511"/>
+  <path d="M12 22V12H22M42 12H52V22M52 42V52H42M22 52H12V42" fill="none" stroke="#d6d3d1" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M32 51C31 40 33 26 32 13C32 8 38 7.5 38.5 11C38.8 13.5 36 14.2 35 12.6" fill="none" stroke="#10b981" stroke-width="2.6" stroke-linecap="round"/>
+  <path fill="#34d399" d="M32 46 Q25.93 37.63 18.50 37.63 Q25.25 44.38 32 46Z M32 46 Q38.08 37.63 45.50 37.63 Q38.75 44.38 32 46Z M32 39.5 Q26.38 31.75 19.50 31.75 Q25.75 38.00 32 39.5Z M32 39.5 Q37.62 31.75 44.50 31.75 Q38.25 38.00 32 39.5Z M32 33 Q27.05 26.18 21.00 26.18 Q26.50 31.68 32 33Z M32 33 Q36.95 26.18 43.00 26.18 Q37.50 31.68 32 33Z M32 27 Q27.95 21.42 23.00 21.42 Q27.50 25.92 32 27Z M32 27 Q36.05 21.42 41.00 21.42 Q36.50 25.92 32 27Z M32 21.5 Q29.07 17.47 25.50 17.47 Q28.75 20.72 32 21.5Z M32 21.5 Q34.92 17.47 38.50 17.47 Q35.25 20.72 32 21.5Z"/>
 </svg>

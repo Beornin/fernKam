@@ -8,11 +8,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from fernkam.api.routers.cull import (base_dir, file_key, group_folder, share_copy, species_folder_of,
-                                      subdir_for, versions)
+import numpy as np
+
+from fernkam.api.routers.cull import (base_dir, file_key, group_folder, share_copy,
+                                      species_folder_of, subdir_for, versions)
 
 
 def main() -> None:
+
     shot = ["_DSC7763.NEF", "_DSC7763.NEF.dop", "edited_DSC7763.jpg", "_DSC7763-DxO_DeepPRIME 3.dng", "_DSC7763.jpg"]
     assert {file_key(n) for n in shot} == {"dsc7763"}, [file_key(n) for n in shot]
     assert file_key("_DSC7764.NEF") != file_key("_DSC7763.NEF")
@@ -43,7 +46,6 @@ def main() -> None:
 
     # Smaller copy for sharing: same pixels count, smaller file, camera info kept; a TIFF comes out upright.
     from PIL import Image
-    import numpy as np
     with tempfile.TemporaryDirectory() as t:
         t = Path(t)
         noise = Image.fromarray(np.random.default_rng(1).integers(0, 255, (300, 400, 3), dtype=np.uint8))

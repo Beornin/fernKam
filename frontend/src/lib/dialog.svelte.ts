@@ -51,6 +51,23 @@ export function ask(message: string, tone: DialogRequest['tone'] = 'danger') {
 	return push('ask', message, tone);
 }
 
+/** Corner notices that fade on their own, as Lightroom's and PhotoLab's do: work that finished, a
+ * result worth knowing. notify() is for what has to be read before going on. */
+export interface Toast { id: number; message: string; tone: 'default' | 'danger' }
+export const toasts = $state<Toast[]>([]);
+
+export function toast(message: string, tone: Toast['tone'] = 'default') {
+	if (toasts.some((t) => t.message === message)) return;
+	const id = nextId++;
+	toasts.push({ id, message, tone });
+	setTimeout(() => dismissToast(id), tone === 'danger' ? 15000 : 6000);
+}
+
+export function dismissToast(id: number) {
+	const i = toasts.findIndex((t) => t.id === id);
+	if (i !== -1) toasts.splice(i, 1);
+}
+
 export function settle(req: DialogRequest, ok: boolean) {
 	const i = dialogQueue.findIndex((d) => d.id === req.id);
 	if (i !== -1) dialogQueue.splice(i, 1);

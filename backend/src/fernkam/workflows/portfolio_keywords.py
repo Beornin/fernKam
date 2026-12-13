@@ -9,11 +9,14 @@ For the folders picked (each with everything under it):
 2. Species tags are linked to GBIF with their IUCN category and whether they were introduced to the US
    (the Status tags), and every picture gets its Camera › maker › model tag: what Learn all tags does.
 3. Research words and Darwin Core fields (what Export for web gives a copy) are refreshed; a picture whose
-   words changed is marked for write-back, and Maintenance > DB -> Files puts them into the file.
+   words changed is marked for write-back; run from the app, the files are written when it ends
+   (api/routers/workflows.py keywords_then_write), else Maintenance > DB -> Files does it.
 4. RAW/ files are stacked with their JPGs, then every picture without a licensing Ref gets one
    (reference_tags: REF-<n>, shared by a stack), marked for write-back like the research words.
-Listed, not changed: Latin names GBIF spells differently or doesn't know (a typo?), folders with pictures but no Latin name, and
-pictures in a species folder already approved as another species. Preview changes nothing.
+A picture moved by hand (the scan saw it) out of one species folder into another loses the old folder's species tag;
+steps 2-3 then drop its Status tags and research words. Listed, not changed: Latin names GBIF spells differently or
+doesn't know (a typo?), folders with pictures but no Latin name, and pictures in a species folder approved as another
+species they weren't moved out of (two in frame, or a slip worth a look). Preview changes nothing.
 """
 from __future__ import annotations
 
@@ -37,6 +40,12 @@ def species_folder(album: str, root: str) -> Optional[str]:
         if folder_species(parts[i - 1]):
             return "/".join(parts[:i])
     return None
+
+
+def same_line(a: str, b: str) -> bool:
+    """One Latin name is the other or a rank under it: 'ardea alba' / 'ardea alba egretta', 'sylvilagus sp.' / 'sylvilagus aquaticus'."""
+    a, b = (re.sub(r"\s+sp\.?$", "", x.lower()) for x in (a, b))
+    return a == b or a.startswith(b + " ") or b.startswith(a + " ")
 
 
 def run(paths: list[str], dry_run: bool = True) -> None:
@@ -119,6 +128,12 @@ async def _folder_tags(db, roots: list[str], taxa: dict, dry_run: bool) -> None:
             WHERE x.verified_at IS NOT NULL AND t.path <@ 'Wildlife' AND NOT t.is_fact AND x.photo_id = ANY(:p)"""),
             {"p": [p for p, _ in photos]})).all():
         approved[pid].add(tid)
+    names = {t.id: t.name for t in tags}
+    moved_from = defaultdict(set)   # picture -> Latin names of the species folders it was moved out of by hand
+    for pid, src in (await db.execute(text("""SELECT photo_id, details->>'from' FROM outside_changes
+            WHERE kind = 'moved' AND photo_id = ANY(:p)"""), {"p": [p for p, _ in photos]})).all():
+        if src and "/" in src and (f := species_folder(src.rsplit("/", 1)[0], "")):
+            moved_from[pid].add(latin_of(f.rsplit("/", 1)[-1]))
     unknown, respelt, conflicts, made, fixed = [], [], Counter(), [], 0
     for folder, pids in sorted(by_folder.items()):
         fs = folder_species(folder.rsplit("/", 1)[-1])
@@ -164,7 +179,23 @@ async def _folder_tags(db, roots: list[str], taxa: dict, dry_run: bool) -> None:
             tag = await create_tag(db, name=name, parent_id=parent_id, is_person=False)
             by_latin[fs["latin"].lower()].append(tag)
         todo = [p for p in pids if tag.id not in approved[p]]
-        conflicts[folder] += sum(1 for p in todo if approved[p] & species_ids)
+        # Another species on a picture here: dropped if it was moved here by hand out of that species'
+        # folder (it was misfiled), else listed. A rank above or below (species / subspecies) is left.
+        stale, left = defaultdict(list), set()
+        for p in pids:
+            for o in approved[p] & species_ids - {tag.id}:
+                if any(same_line(latin_of(names[o]), x) for x in (fs["latin"], latin_of(tag.name))):
+                    continue
+                if latin_of(names[o]) in moved_from[p]:
+                    stale[o].append(p)
+                else:
+                    left.add(p)
+        conflicts[folder] += len(left)
+        for o, ps in stale.items():
+            print(f"   {len(ps):>5} moved here out of {names[o]}: that tag {'would be' if dry_run else 'was'} removed  ({folder})")
+            if not dry_run:
+                await db.execute(text("DELETE FROM photo_tags WHERE tag_id = :t AND photo_id = ANY(:ids)"), {"t": o, "ids": ps})
+                await db.execute(text("UPDATE photos SET file_sync_dirty = true WHERE id = ANY(:ids)"), {"ids": ps})
         fixed += len(todo)
         if todo and not dry_run:
             await db.execute(text("""INSERT INTO photo_tags (photo_id, tag_id, verified_at) SELECT unnest(CAST(:ids AS int[])), :t, now()
@@ -184,7 +215,7 @@ async def _folder_tags(db, roots: list[str], taxa: dict, dry_run: bool) -> None:
         print(f"   GBIF has no single match for this Latin name (a typo, or a name it lacks): {u}")
     for f, n in conflicts.items():
         if n:
-            print(f"   {n} pictures in {f} were already approved as another species too: worth a look")
+            print(f"   {n} pictures in {f} are approved as another species too (not moved here out of its folder): worth a look")
     for album, n in sorted(unnamed.items()):
         print(f"   no Latin name in the folder, left alone: {album} ({n})")
 
@@ -239,7 +270,7 @@ async def _research(db, roots: list[str], lib: Path, s, taxa: dict, dry_run: boo
     if not dry_run:
         await db.commit()
     print(f"   {changed} of {len(rows)} pictures {'would get' if dry_run else 'got'} new research words"
-          + ("" if dry_run else "; Maintenance > DB -> Files writes them into the files."))
+          + ("" if dry_run else "; they are written into the files next"))
 
 
 async def _refs(db, roots: list[str], dry_run: bool) -> None:

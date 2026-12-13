@@ -12,6 +12,8 @@
 				try {
 					var t = localStorage.getItem('fernkam-theme');
 					if (t) document.documentElement.setAttribute('data-theme', t);
+					var s = localStorage.getItem('fernkam-surface');
+					if (s) document.documentElement.setAttribute('data-surface', s);
 				} catch (e) {}
 			})();
 		</script>

@@ -1303,6 +1303,100 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
   0.5 s for a 114 MB TIFF per write. End to end on a real photo: the tag reached the file 9 s after
   the edit, the database recorded the write, and the viewer's new File row went from "Writing in a
   few seconds…" to "Up to date".
+- **File shoots** (2026-12-12). A Tools page that lists every shoot waiting in `AA_RAW`
+  and groups its look-alike shots (BioCLIP cosine ≥ 0.9 to a group's first shot). It guesses
+  each group's species once, the way Cull's species panel does, and shows the Portfolio folder
+  each species would go to (existing or new). You approve rows, fix them with Change… or by
+  picking tiles, and File then tags each shot's versions and moves them with Cull's own filing.
+  A shot already approved as a species keeps it. On the 8 waiting shoots (622 shots) this made
+  84 groups in 65 s, against 11.4 min guessing shot by shot. The largest shoot (305 shots,
+  27 species) takes about 35 s. Every filing move, from Cull too, is now appended to
+  `backend/data/file_moves.csv`. Fixed along the way: sub-group tags (Woodpeckers, Warblers,
+  Rattlesnakes and 8 more) counted as species, so Cull could suggest "Woodpeckers", and filing
+  would have skipped as "more than one species" any of the 3,778 photos tagged with both a
+  sub-group and its species.
+  Species now means a Wildlife tag with nothing under it.
+  **Same day, second pass.** Look-alike groups are gone. Each tile is now one shot (its NEF and
+  JPG move together) with its own guess, so one wrong guess can't carry a whole burst into the
+  wrong folder. That was affordable because Cull's guess (`photo_info`) got 25× faster. Before,
+  it searched for neighbours with "has an approved species" inside the vector search, which
+  checked tags candidate by candidate: 0.5 s a photo. Now it takes the 400 nearest of all photos
+  and keeps the 40 nearest identified ones: about 20 ms a photo. On a sample of 22 shots it picked
+  the same top species as the old search every time. The 4 waiting shoots (121 shots) are guessed
+  in 2.3 s. Tiles follow the status bar's size slider. **Re-guess** guesses a shoot again, and
+  approvals made since then count at once (guesses come straight from approved photos; there is
+  no model to retrain). Filing, from this page or from Cull, now runs Portfolio keywords and tags
+  on the destination folders: GBIF and Status tags, camera tags, research words, Darwin Core,
+  stacks and Refs. It then writes what changed into those folders' files, as DB → Files would,
+  and both runs show in Tasks.
+- **Feels like it's live** (2026-12-12). The "library changed" signal, which makes open views
+  reload, used to come only from scans. Now filing, every workflow and the duplicate clean-up send
+  it too, so Photos, the album tree and File shoots follow without a refresh. File shoots also
+  re-guesses a shoot whose shot count changed elsewhere. A reload no longer swaps the grid for
+  "Loading…" and throws you back to the top. The grid stays, dims while a new list loads, and
+  keeps your place unless the list is a different one (a different first photo). A background
+  task that ends now shows a toast that fades on its own: "<what ran>: <how it ended> (<time>)",
+  with failures in amber, kept up longer. That works even for tasks too quick to be seen running,
+  because the status-bar poll asks for tasks ended since its last poll (`ended_since`) and never
+  fetches the full 547 KB task list. `toast()` sits beside `notify()`/`ask()`. File shoots uses it
+  for a clean filing and keeps the dialog for anything skipped or failed.
+- **No manual write after keywords** (2026-12-12). A real run of Portfolio keywords and tags from
+  the Workflows page marked what it changed and then waited for Maintenance › DB → Files. That's
+  how 9,210 Portfolio pictures ended up with research words and Refs only in the database. Now
+  `keywords_then_write` writes everything still unwritten under the folders it ran on, as DB →
+  Files does (a second task in Tasks). Filing uses the same helper. Small edits (50 photos or
+  fewer) were already written about 8 s later by auto-write; bulk tag edits still wait for
+  DB → Files. Catch-up run the same night on both portfolio roots (46,275 pictures, 1,280
+  species folders): keywords took 27 m 31 s (162 got their folder's tag, 338 new research words,
+  183 Refs, 23 Status links), then 7,594 pictures written with 0 failures. That left 2 unwritten
+  pictures in the whole library, both outside the portfolio roots.
+- **Scientific and GBIF section** (2026-12-13). The research words and Darwin Core fields that
+  Portfolio keywords and tags writes into the files had shown only on the right panel's Info tab,
+  and not in the viewer at all. A "Scientific and GBIF" section now sits under the tags in both
+  the full-size viewer and the right panel's Tags tab, wherever a photo has that data. It shows
+  each species tag's GBIF link (opens gbif.org) and its IUCN and Introduced to the US status, the
+  Darwin Core fields, and the keywords in the file. The photo detail endpoint returns the GBIF
+  facts from `species_status` and `tag_species`.
+- **One continuous grid** (2026-12-13). The grid had pages of 500 with Previous/Next buttons. Now
+  it's one list that loads the next 500 as you near the end, using the keyset cursor the list
+  endpoint already had, as digiKam and Lightroom do. Checked on All Photos (125,644): five
+  scrolls to the bottom loaded 500 each, to 3,000; the rows on screen matched the same list
+  fetched by offset, in order. The viewer loads more as it steps past the last loaded photo. A
+  reload after a library change loads as far as you had scrolled, so you keep your place. Ctrl+A
+  selects what's loaded so far and says so. The scrollbar only covers what's loaded so far.
+- **Show file types instead of sorting by them** (2026-12-13). The "File type (JPG first)" sort is
+  gone. The photos toolbar now has Show checkboxes (JPG, RAW, TIFF, Other, Video), and unticking
+  RAW shows only the finished pictures. The choice is kept across albums and restarts, and the
+  list endpoint takes `hide_types`. The sorts are newest, oldest, highest rated, filename A–Z,
+  the new "Largest first" (with its own cursor) and recently imported. An old link's unknown sort
+  now falls back to the default together with its cursor; before, it could repeat the first page
+  forever. Checked on a 447-item month folder: hiding RAW left 408, all JPG and MP4. Largest
+  first came back in size order, and stayed in order across a cursor page.
+- **New logo** (2026-12-12). A fern frond in autofocus brackets, its tip still uncurling like a
+  fiddlehead, green on a near-black green tile. It replaces the camera icon in the favicon, the
+  nav rail (it was the letters "fK") and `assets/fernkam.ico`. `scripts/generate_icon.py` draws
+  the .ico from the same 64-unit shapes as the SVG. The exe was rebuilt with it the same night:
+  its embedded icon was checked, and it started cleanly and shut down fully when its window closed.
+- **Color profiles** (2026-12-12). Settings › Appearance has 20 named profiles (Classic, Darkroom,
+  Golden Hour, Blue Hour, Fern, Lightbox, Sepia, Field Guide…). Each pairs one of 10 background
+  tints with one of the 10 accents, and either can be changed after. A tint is 11 CSS variables
+  over Tailwind's zinc-* scale (`[data-surface]` in app.css), the same trick the accents use for
+  amber-*, so no component changed. The two light tints (Paper, Cream) run the scale backwards.
+  Each profile card previews in its own colors. The page background and scrollbars, hard-coded
+  before, now follow the tint. Known rough edge: the light tints keep a few fixed violet and
+  emerald tints that were picked for dark backgrounds.
+- **Misfiled pictures moved by hand lose the wrong species** (2026-12-12). Portfolio keywords
+  and tags gave a picture its folder's species but left the old one. It said so once ("worth a
+  look"), then never again, so the wrong Latin name stayed in the research words, Darwin Core
+  and Status tags written into the file. Now a picture that the scan saw moved out of one species
+  folder into another loses the old folder's species tag. Steps 2–3 then drop its Status tags
+  and research words, and DB → Files rewrites the file's keywords. A species above or below the
+  folder's (a species tag in a subspecies folder, a genus tag) is left alone. So is another
+  species the picture wasn't moved out of (two in frame), which is now listed on every run.
+  Preview on Portfolio: 4 pictures to fix (2 Little Blue Herons out of Tricolored Heron, 2 Wood
+  Storks out of American White Ibis). Across both portfolio folders, 394 pictures carried a
+  second species: 358 were Great Egret species tags in a subspecies folder (left alone), and the
+  rest were mostly subspecies or genus pairs.
 - **Ready to share** (2026-12-09). Every version of every file and every commit message was
   scanned for personal details and secrets: a personal test video and old local database
   passwords were found in early commits and removed from the whole history, along with paths

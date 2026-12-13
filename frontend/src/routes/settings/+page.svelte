@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { notify } from '$lib/dialog.svelte';
 	import { onMount } from 'svelte';
-	import { Settings as SettingsIcon, Sparkles, Loader2, Palette, FolderSync } from '@lucide/svelte';
+	import { Settings as SettingsIcon, Sparkles, Loader2, Palette, FolderSync, Check } from '@lucide/svelte';
 	import { api } from '$lib/api';
-	import { themeStore, THEMES } from '$lib/stores';
+	import { themeStore, THEMES, surfaceStore, SURFACES, PROFILES } from '$lib/stores';
 
 	let sensitivity = $state(0.85);
 	let loading = $state(true);
@@ -76,9 +76,38 @@
 			</div>
 			<h2 class="text-lg font-semibold text-zinc-100">Appearance</h2>
 		</div>
-		<p class="text-sm text-zinc-400 mb-5">
-			Pick an accent color for the whole app — nav highlights, buttons, and links all switch together.
+		<p class="text-sm text-zinc-400 mb-3">
+			A color profile sets the background tint and the accent together; change either one below to make your own.
 		</p>
+		<div class="grid grid-cols-4 lg:grid-cols-5 gap-2 mb-6">
+			{#each PROFILES as p (p.id)}
+				{@const on = $surfaceStore === p.surface && $themeStore === p.theme}
+				<!-- Each card carries its own data-surface / data-theme, so it previews in its own colors. -->
+				<button onclick={() => { $surfaceStore = p.surface; $themeStore = p.theme; }}
+					data-surface={p.surface} data-theme={p.theme}
+					class="text-left rounded-lg border-2 overflow-hidden bg-zinc-950 {on ? 'border-amber-500' : 'border-zinc-800 hover:border-zinc-600'}">
+					<div class="flex h-10">
+						<div class="w-3 bg-zinc-900 border-r border-zinc-800"></div>
+						<div class="flex-1 p-1.5 flex gap-1 items-start">
+							<div class="w-6 h-4 rounded-sm bg-zinc-800"></div><div class="w-6 h-4 rounded-sm bg-zinc-800"></div>
+							<div class="ml-auto w-5 h-2 rounded-full bg-amber-500"></div>
+						</div>
+					</div>
+					<div class="px-2 py-1 bg-zinc-900 border-t border-zinc-800 text-[11px] text-zinc-200 flex items-center gap-1">
+						{p.label}{#if on}<Check size={10} class="text-amber-400 ml-auto" />{/if}
+					</div>
+				</button>
+			{/each}
+		</div>
+		<p class="text-xs font-medium text-zinc-300 mb-2">Background</p>
+		<div class="flex flex-wrap gap-2 mb-5">
+			{#each SURFACES as s (s.id)}
+				<button onclick={() => $surfaceStore = s.id} data-surface={s.id}
+					class="flex items-center gap-1.5 pl-1 pr-2.5 py-1 rounded-full border text-xs bg-zinc-900 text-zinc-200 {$surfaceStore === s.id ? 'border-amber-500' : 'border-zinc-700'}">
+					<span class="w-4 h-4 rounded-full bg-zinc-950 border border-zinc-600"></span>{s.label}</button>
+			{/each}
+		</div>
+		<p class="text-xs font-medium text-zinc-300 mb-2">Accent</p>
 		<div class="grid grid-cols-5 gap-3">
 			{#each THEMES as t}
 				<button

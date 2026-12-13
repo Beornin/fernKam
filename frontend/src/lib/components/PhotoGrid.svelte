@@ -6,17 +6,18 @@
 	import { formatBytes, formatDuration } from '$lib/format';
 	import { COLOR_LABEL_CLASS } from '$lib/colorLabels';
 
-	let { photos, onSelect, onContext, selectedIds = $bindable(new Set<number>()) }: {
+	let { photos, onSelect, onContext, onNearEnd, selectedIds = $bindable(new Set<number>()) }: {
 		photos: PhotoSummary[];
 		onSelect?: (p: PhotoSummary) => void;
 		onContext?: (p: PhotoSummary, e: MouseEvent) => void;
+		onNearEnd?: () => void;   // the list grows as you scroll: called when its last rows come near
 		selectedIds?: Set<number>;
 	} = $props();
 
 	const thumbSize = $derived($thumbSizeStore);
 
 	// ── Row virtualization ──
-	// A page can hold up to 500 photos; rendering every tile at once was
+	// The list can hold thousands of photos; rendering every tile at once was
 	// ~5-8k DOM nodes (and 500 <img> requests) even when only a couple dozen
 	// rows are actually on screen. Only the visible row range (+ overscan) is
 	// rendered; a full-height spacer keeps the scrollbar/scroll-position correct.
@@ -56,19 +57,27 @@
 		Math.min(totalRows, Math.ceil((scrollTop + containerHeight) / rowHeight) + OVERSCAN_ROWS)
 	);
 
+	// ponytail: the scrollbar covers what's loaded so far; a jump to the far end of a huge list
+	// loads its way there page by page. Offset fetches of any region if that gets slow.
+	$effect(() => { if (totalRows && lastVisibleRow >= totalRows - 20) onNearEnd?.(); });
+
 	const visiblePhotos = $derived.by(() => {
 		const startIdx = firstVisibleRow * columns;
 		const endIdx = Math.min(photos.length, lastVisibleRow * columns);
 		return photos.slice(startIdx, endIdx);
 	});
 
-	// Reset scroll when the photo list itself changes (new page/filter) so a
-	// leftover scrollTop from a longer previous list doesn't leave the grid
-	// looking blank.
+	// Back to the top for a different list (new page/filter), so a leftover scrollTop from a longer
+	// list doesn't leave the grid blank. The same list reloaded (the library changed) keeps your place.
+	// ponytail: "different" = a different first photo; a filter that keeps the same first photo keeps the scroll.
+	let firstId: number | undefined;
 	$effect(() => {
-		void photos;
-		scrollTop = 0;
-		if (scrollerEl) scrollerEl.scrollTop = 0;
+		const id = photos[0]?.id;
+		if (id !== firstId) {
+			firstId = id;
+			if (scrollerEl) scrollerEl.scrollTop = 0;
+		}
+		scrollTop = scrollerEl?.scrollTop ?? 0;   // a shorter list clamps it
 	});
 
 	function handleScroll(e: Event) {
