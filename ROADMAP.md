@@ -1199,6 +1199,10 @@ Tasks page is light-themed with no Cancel; Move → Root does nothing.
   GBIF's respelt names are accepted (*Heterodon platirhinos*). Preview on Portfolio + his Level 2:
   1,257 species folders, 4 pictures to tag; 72 tags to check with GBIF. No "USA" keyword (states and
   counties only).
+- **Other names in a folder** (2026-12-14): "Santa Fe Cave Crayfish (aka Red-eyed Cave Crayfish)
+  (Procambarus erythrops)" is read as a species folder; the aka name is kept as a keyword. Its 37
+  pictures: tag renamed to Santa Fe, research words and Darwin Core rewritten and written to the
+  files (37 of 37, 0 failed).
 - **Backup** timeout 5 min → 1 h (the dump outgrew it; two cut-off dumps had been listed as
   backups); a failed dump is deleted; restore has no timeout (a killed `--clean` restore leaves a
   half-dropped database).

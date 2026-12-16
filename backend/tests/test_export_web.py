@@ -23,7 +23,11 @@ def test_core_stem_finds_the_original():
 
 def test_species_from_names():
     assert folder_species("Wingtail Crayfish - Juvenile (Procambarus latipleurum)") == {
-        "common": "Wingtail Crayfish", "note": "Juvenile", "latin": "Procambarus latipleurum"}
+        "common": "Wingtail Crayfish", "note": "Juvenile", "aka": None, "latin": "Procambarus latipleurum"}
+    assert folder_species("Santa Fe Cave Crayfish (aka Red-eyed Cave Crayfish) (Procambarus erythrops)") == {
+        "common": "Santa Fe Cave Crayfish", "note": "Red-eyed Cave Crayfish", "aka": "Red-eyed Cave Crayfish",
+        "latin": "Procambarus erythrops"}
+    assert folder_species("Osprey (Pandion haliaetus)")["note"] is None
     assert folder_species("Box turtle (Terrapene sp.) [genus]") is None
     assert split_name("Osprey (Pandion haliaetus)") == ["Osprey", "Pandion haliaetus"]
     assert split_name("Crayfish") == ["Crayfish"]

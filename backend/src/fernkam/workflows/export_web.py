@@ -32,7 +32,8 @@ from fernkam.workflows.shared import RAW_EXTENSIONS, format_elapsed
 IMAGES = {".jpg", ".jpeg", ".tif", ".tiff", ".png", ".webp"}   # what Pillow opens
 
 _EDITED = re.compile(r"^(edited|edit|final|export)(?=[_\- ])|[_\- ]+(dxo.*|edited|edit|final|export|copy|enhanced.*|\(\d+\))$", re.I)
-_SPECIES = re.compile(r"^(?P<common>[^()]+?)(?:\s+-\s+(?P<note>[^()]+?))?\s*\((?P<latin>[A-Z][a-z]+(?: [a-z.]+)*)\)\s*$")
+_SPECIES = re.compile(r"^(?P<common>[^()]+?)(?:\s+-\s+(?P<note>[^()]+?)|\s+\((?i:aka)\s+(?P<aka>[^()]+?)\))?"
+                      r"\s*\((?P<latin>[A-Z][a-z]+(?: [a-z.]+)*)\)\s*$")
 
 # Words people type for a GBIF class ("herps": reptiles and amphibians).
 PLAIN_CLASS = {"Mammalia": ["mammal"], "Aves": ["bird"], "Amphibia": ["amphibian", "herps"], "Insecta": ["insect"],
@@ -81,9 +82,13 @@ def split_name(name: str) -> list[str]:
 
 
 def folder_species(folder: str) -> Optional[dict]:
-    """'Wingtail Crayfish - Juvenile (Procambarus latipleurum)' -> common, note, latin."""
-    m = _SPECIES.match(folder)
-    return m.groupdict() if m else None
+    """'Wingtail Crayfish - Juvenile (Procambarus latipleurum)' -> common, note, latin. An other name,
+    'Santa Fe Cave Crayfish (aka Red-eyed Cave Crayfish) (Procambarus erythrops)', is the note."""
+    if not (m := _SPECIES.match(folder)):
+        return None
+    d = m.groupdict()
+    d["note"] = d["aka"] or d["note"]
+    return d
 
 
 def _dedupe(words) -> list[str]:
@@ -192,6 +197,8 @@ async def _metadata(db, f: Path, lib: Path, s, taxa: dict, exif: Optional[dict] 
             kw += [n for a in (t.ancestors or []) for n in split_name(a)]
         kw += [row.state] if row.state else []
     folder = folder_species(f.parent.name)
+    if folder and folder["aka"]:
+        kw.append(folder["aka"])   # the folder's other name stays findable, tagged or not
     if not species and folder:  # not tagged yet: the species folder names it
         kw += [folder["common"], folder["latin"], folder["note"] or ""]
         kw += await _from_species_tag(db, folder["latin"], taxa, folder["common"])
