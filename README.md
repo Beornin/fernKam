@@ -20,6 +20,14 @@ and rough place boxes are sent), and a one-time US county map (US Census).
 [Using it](#using-it). [WORKFLOWS.md](WORKFLOWS.md) says exactly what each action does to the
 database and to your files.
 
+![A species folder in the library: one continuous grid, with RAW, JPG and TIFF filters](assets/screenshots/library.jpg)
+
+| ![The photo viewer](assets/screenshots/viewer.jpg) | ![Cull mode](assets/screenshots/cull.jpg) |
+|---|---|
+| **The viewer:** camera data, tags, and the species' scientific names from GBIF, written into the file as keywords. | **Cull mode:** rate, reject, or keep the sharpest of a burst, with fernKam's species guess beside each photo; then file the keepers into species folders. |
+
+<sub>The photos in these screenshots are the author's own; please don't reuse them.</sub>
+
 ## Features
 
 - **Browse**: album folders mirrored from disk, a timeline, hierarchical tags (`ltree`), star
