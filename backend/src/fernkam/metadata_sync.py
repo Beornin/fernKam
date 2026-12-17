@@ -387,11 +387,19 @@ def parse_exif_dict(meta: dict, file_path: Path) -> dict:
     label_raw = (meta.get("Label") or "").lower()
     color_label = COLOR_LABEL_FROM_NAME.get(label_raw)
 
-    # Face regions (MWG)
+    # Face regions (MWG). Focus, Pet and BarCode regions aren't faces; an iPhone adds a
+    # Focus region over each face it saw.
     faces = []
     region_info = meta.get("RegionInfo") or {}
     region_list = region_info.get("RegionList") or []
+    applied = region_info.get("AppliedToDimensions") or {}
+    try:
+        region_dims = (int(float(applied["W"])), int(float(applied["H"])))
+    except (KeyError, TypeError, ValueError):
+        region_dims = None
     for r in region_list:
+        if (r.get("Type") or "Face") != "Face":
+            continue
         area = r.get("Area") or {}
         faces.append({
             "name": r.get("Name", ""),
@@ -451,6 +459,7 @@ def parse_exif_dict(meta: dict, file_path: Path) -> dict:
         "title": _as_text(meta.get("Title") or meta.get("XPTitle")),
         "caption": _as_text(meta.get("Description") or meta.get("ImageDescription") or meta.get("Caption-Abstract")),
         "faces": faces,
+        "region_dims": region_dims,
         "img_w": meta.get("ImageWidth") or meta.get("ExifImageWidth"),
         "img_h": meta.get("ImageHeight") or meta.get("ExifImageHeight"),
         "width": meta.get("ImageWidth") or meta.get("ExifImageWidth"),
@@ -491,91 +500,40 @@ def read_file_metadata(file_path: Path) -> dict:
 
 # ═══════════════════════════ WRITE TO FILE ═══════════════════════════════════
 
-def write_file_metadata(
-    file_path: Path,
-    *,
-    tags: Optional[list[str]] = None,
-    tag_paths: Optional[list[str]] = None,
-    rating: Optional[int] = None,
-    color_label: Optional[int] = None,
-    title: Optional[str] = None,
-    caption: Optional[str] = None,
-    faces: Optional[list[dict]] = None,   # {name, x, y, w, h} pixel coords
-    img_w: Optional[int] = None,
-    img_h: Optional[int] = None,
-) -> bool:
-    """Write metadata to file via exiftool. Returns True on success."""
-    et = _et()
-    if not et:
-        return False
+# Face boxes in the database are on the picture as shown (what face detection, crops and the
+# viewer use). MWG regions in a file are on the image as stored, before EXIF Orientation turns
+# it: iPhones write them so (AppliedToDimensions is the stored size, and on a sideways-stored
+# photo the faces' roll is 270 and the boxes are square only in that frame). These turn one into
+# the other. _TURNS: where a point (u, v) of the stored image, as fractions of its width and
+# height, shows under each Orientation, as fractions of the shown picture.
+_TURNS = {1: lambda u, v: (u, v), 2: lambda u, v: (1 - u, v), 3: lambda u, v: (1 - u, 1 - v),
+          4: lambda u, v: (u, 1 - v), 5: lambda u, v: (v, u), 6: lambda u, v: (1 - v, u),
+          7: lambda u, v: (1 - v, 1 - u), 8: lambda u, v: (v, 1 - u)}
+_UNTURN = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 8, 7: 7, 8: 6}
 
-    payload: dict = {"SourceFile": str(file_path)}
 
-    if tags is not None:
-        payload["Subject"] = tags
-        payload["Keywords"] = tags
-        if tag_paths:
-            payload["HierarchicalSubject"] = [t.replace("/", "|") for t in tag_paths]
+def region_to_box(cx: float, cy: float, nw: float, nh: float, orientation, w: int, h: int,
+                  applied: Optional[tuple] = None) -> tuple[int, int, int, int]:
+    """A file's MWG region (normalised, centred) as a pixel box (x, y, w, h) on the picture as
+    shown. w, h: the stored size. A region whose AppliedToDimensions is the shown size of a
+    sideways photo was written on the picture as shown, and is taken as it is."""
+    o = orientation if orientation in _TURNS else 1
+    sw, sh = (h, w) if o >= 5 else (w, h)
+    if not (o >= 5 and w != h and applied == (h, w)):
+        cx, cy = _TURNS[o](cx, cy)
+        if o >= 5:
+            nw, nh = nh, nw
+    return int((cx - nw / 2) * sw), int((cy - nh / 2) * sh), int(nw * sw), int(nh * sh)
 
-    if rating is not None:
-        payload["Rating"] = max(0, min(5, rating))
-        payload["RatingPercent"] = max(0, min(5, rating)) * 20
 
-    if color_label is not None:
-        payload["Label"] = COLOR_LABEL_TO_NAME.get(color_label, "")
-
-    if title is not None:
-        payload["Title"] = title
-
-    if caption is not None:
-        payload["Description"] = caption
-        payload["Caption-Abstract"] = caption
-
-    if faces is not None and img_w and img_h:
-        region_list = []
-        for f in faces:
-            if None in (f.get("x"), f.get("y"), f.get("w"), f.get("h")):
-                continue
-            cx = round((f["x"] + f["w"] / 2) / img_w, 6)
-            cy = round((f["y"] + f["h"] / 2) / img_h, 6)
-            nw = round(f["w"] / img_w, 6)
-            nh = round(f["h"] / img_h, 6)
-            entry: dict = {
-                "Area": {"X": cx, "Y": cy, "W": nw, "H": nh, "Unit": "normalized"},
-                "Type": "Face",
-            }
-            if f.get("name"):
-                entry["Name"] = f["name"]
-            region_list.append(entry)
-        payload["RegionInfo"] = {
-            "AppliedToDimensions": {"W": img_w, "H": img_h, "Unit": "pixel"},
-            "RegionList": region_list,
-        }
-
-    _clear_stale_tmp([str(file_path)])
-    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".json")
-    try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
-            json.dump([payload], fh, ensure_ascii=False)
-
-        result = subprocess.run(
-            [et, "-overwrite_original", f"-json={tmp_path}", str(file_path)],
-            capture_output=True, stdin=subprocess.DEVNULL, timeout=30,
-        )
-        if result.returncode != 0:
-            logger.warning("exiftool write failed for %s: %s",
-                           file_path.name,
-                           result.stderr.decode(errors="replace"))
-            return False
-        return True
-    except Exception as exc:
-        logger.warning("exiftool write exception for %s: %s", file_path.name, exc)
-        return False
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+def box_to_region(x, y, bw, bh, orientation, w: int, h: int) -> tuple[float, float, float, float]:
+    """A pixel box on the picture as shown as an MWG region on the image as stored:
+    (cx, cy, nw, nh), normalised. The inverse of region_to_box. w, h: the stored size."""
+    o = orientation if orientation in _TURNS else 1
+    sw, sh = (h, w) if o >= 5 else (w, h)
+    cx, cy = _TURNS[_UNTURN[o]]((x + bw / 2) / sw, (y + bh / 2) / sh)
+    nw, nh = (bh / sh, bw / sw) if o >= 5 else (bw / sw, bh / sh)
+    return round(cx, 6), round(cy, 6), round(nw, 6), round(nh, 6)
 
 
 # ═══════════════════════════ BATCH HELPERS ═══════════════════════════════════
@@ -693,10 +651,7 @@ def build_photo_payload(photo, tags: list, faces: list, path_names: Optional[dic
         person_name = f.person_tag.name if f.person_tag else (f.region_name or "")
         if not person_name.strip():
             continue
-        cx = round((f.x + f.w / 2) / img_w, 6)
-        cy = round((f.y + f.h / 2) / img_h, 6)
-        nw = round(f.w / img_w, 6)
-        nh = round(f.h / img_h, 6)
+        cx, cy, nw, nh = box_to_region(f.x, f.y, f.w, f.h, photo.orientation, img_w, img_h)
         face_regions.append({
             "Area": {"X": cx, "Y": cy, "W": nw, "H": nh, "Unit": "normalized"},
             "Type": "Face",

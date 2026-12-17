@@ -1401,6 +1401,87 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
   Storks out of American White Ibis). Across both portfolio folders, 394 pictures carried a
   second species: 358 were Great Egret species tags in a subspecies folder (left alone), and the
   rest were mostly subspecies or genus pairs.
+- **Discover shows 1,000 results, and the right ones** (2026-12-16). A search for "kids with
+  pumpkins" missed the photo it was for. The photo had its CLIP vector (125,635 of 125,644 are
+  embedded); the search didn't reach it. Discover asked for 200 results and got 40, because the
+  vector index stops at `hnsw.ef_search` rows (40 by default), and the photo ranked 52nd. Of
+  the true top 100, the index returned 40. Text search now compares against every photo:
+  0.43–0.47 s for the top 1,000, which the grid scrolls through. The index set to 1,000 rows was
+  no faster and missed 1–2.5% of the top 1,000. Suggesting tags for a folder used the same
+  index filtered to tagged photos and ran short too: it now keeps scanning (41 neighbour votes
+  instead of 24 on a 2026-10 phone folder, +0.1 s). Similar photos and one photo's suggested
+  tags already compared against every photo (measured: same results either way).
+- **Discover searches with SigLIP 2** (2026-12-16). 15 searches with known answers: everyday
+  scenes scored by the photos in folders named for them (Halloween, Christmas, weddings,
+  birthdays, beach, graduation, pumpkins), wildlife by approved species tags. Right photos in the
+  top 100: CLIP 250 scenes / 600 wildlife, **SigLIP 2 314 / 692**, BioCLIP 2 264 / 718, CLIP and
+  SigLIP 2 merged 291 / 665, all three 279 / 698. So it is SigLIP 2 alone, not a mix; CLIP is
+  the fallback while SigLIP 2 isn't installed with its text part. 0.55–0.63 s a search (4 s for
+  the first, loading the text part). SigLIP 2's scores sit near 0.1 and don't compare across
+  searches (nonsense text scores like "wedding"), so it returns its best 1,000 with no cut-off.
+  Similar photos and suggested tags still use CLIP (not measured). A SigLIP-sized cast in the
+  query failed on BioCLIP 2's rows (same table) until the model filter moved into WHERE.
+- **One place to index: Maintenance › Search index** (2026-12-16). Indexing lived in three places
+  (Discover's "Index N more" for CLIP, Tag Review's Models panel per model, every scan for new and
+  changed photos). The card lists each model's indexed and missing photos and runs one task:
+  index the missing photos, re-index a folder (and the folders in it), or re-index everything,
+  with every model in use. Discover's button and the Models panel's CLIP button use the same job.
+  Measured: a 3-photo folder rewrote 3 vectors per model; the library's 9 missing are unreadable
+  by every model (8 HEIC phone photos, whose reader isn't installed, and one video). Installing
+  a new model stays in the Models panel. Maintenance's task watcher also stops on a cancelled
+  task now (it only knew completed and failed).
+- **Workflows' pipeline refreshes** (2026-12-16). The Pipeline and RAW health numbers loaded once,
+  so they showed what was there before a run. They reload when a workflow finishes and when the
+  library changes (a scan, another page's moves). Checked in the browser: one load on open, one
+  after a run.
+- **Newer vision models tried for the double-check; qwen3-vl:32b stays** (2026-12-16). 50 photos
+  with an approved species, each asked about its own species (yes) and a look-alike from the
+  same group (no), the way the check asks, on a 24 GB card with the desktop's apps using 4.7 GB:
+  qwen3-vl:32b 84/100 (39 yes, 45 no) at 0.89 s a question; **gemma4:31b 87/100** (40, 47) at
+  3.0 s; qwen3.8:27b 82/100 (46, 36) at 0.96 s. Three points on 100 questions is within chance,
+  Gemma 4 is 3.4× slower, and Qwen3.8 says yes to 14 of 50 look-alikes, the mistake a
+  double-check is there to catch. Not changed: Ollama 0.40 reports which models see, so a newer
+  model is found without adding its name to the list. Both removed from Ollama afterwards (37 GB),
+  and the five unused older ones too (llama3.1:8b, llava:13b, minicpm-v, llama3.2-vision:11b,
+  moondream; 28 GB): only qwen3-vl:32b is left.
+- **iPhone HEIC photos open** (2026-12-16). The library's 8 HEIC photos had no thumbnail and no
+  search vectors: Pillow can't read HEIC by itself. `pillow-heif` is now a dependency, registered
+  once in `fernkam/__init__.py` so every place that opens a picture reads HEIC (thumbnails,
+  search indexing, faces, Cull, export), and the viewer turns HEIC into JPEG as it already did
+  for TIFF, since browsers can't show it. All 8 now have a thumbnail (0.3–0.5 s each) and CLIP,
+  SigLIP 2 and BioCLIP 2 vectors. Face crops now decode the way face detection does (cv2 could
+  not read HEIC): the 36 faces in their folder got crops in 5 s. Their face boxes read from the
+  iPhone files' own face tags were off on sideways photos: fixed in the next entry.
+- **Face regions in files turn with Orientation** (2026-12-16). A file's MWG face regions sit on
+  the image as stored, before EXIF Orientation turns it; fernKam's face boxes sit on the picture
+  as shown (detection, crops, viewer). iPhones write them so: AppliedToDimensions 5712×4284 on an
+  orientation-6 photo, face roll 270, boxes square only in that frame. fernKam ignored
+  Orientation both ways. Reading: `region_to_box` turns each region (a region whose
+  AppliedToDimensions is the shown size is taken as shown), and Focus/Pet regions are no longer
+  imported as faces (iPhones add a Focus region over each face). Writing: `box_to_region` turns
+  boxes back, so digiKam, Lightroom and Photos read them in place. The unused
+  `write_file_metadata` (same old math) is gone. Measured: of 39 faces ever imported from files,
+  22 on sideways iPhone photos (JPEG and HEIC) move onto the faces (14 checked by eye), 8 were
+  already right, 6 are Focus regions, 3 have no region left in the file. fernKam's own write-back
+  had put regions with the old math into ~5,050 rotated photos (3,919 orientation 6, 786
+  orientation 8, 345 orientation 3; 12 of 12 sampled files match it). Applied: the 22 faces moved
+  (crops re-cut), the 6 Focus regions removed, and all 5,050 files rewritten through
+  `write_photos` (the DB → Files path) in 28 min, 0 failed; 30 random files read back to the
+  database's boxes. `tests/test_face_regions.py` checks all 8 orientations against Pillow's
+  exif_transpose and the round trip. `tests/test_heic.py` makes a HEIC and checks
+  a thumbnail comes out.
+- **Maintenance › Rebuild: digiKam-style "redo these" for a folder or the library** (2026-12-16).
+  Tick any of Files, Metadata, Fingerprints, Thumbnails, Search vectors, Faces, Face crops, Face
+  matching, Tag models, Place names, Video lengths, Stacks; hover says what each does. One
+  `rebuild` task runs the existing jobs one after another in that order, each with a new `redo`
+  and folder option (thumbnails, crops, hashes, video lengths, faces, places gained them; metadata
+  and search vectors had them), waits for each, and hands a Cancel on to the running one. Face
+  matching and Tag models are library-wide. A folder with no photos is refused up front; a job
+  that can't start (a scan already running) stops the rebuild with that reason. Measured on a
+  3-photo folder with the 9 folder steps: all ran in order. The face scan's library-wide
+  auto-confirm sweep took ~2.5 min there for no new faces; it now runs only when faces were
+  found (4 s). The hash job now honours Cancel. `tests/test_rebuild.py` starts every step against
+  stand-ins and checks no FastAPI default leaks into a direct call.
 - **Ready to share** (2026-12-09). Every version of every file and every commit message was
   scanned for personal details and secrets: a personal test video and old local database
   passwords were found in early commits and removed from the whole history, along with paths

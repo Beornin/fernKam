@@ -30,6 +30,7 @@ dependencies = [
     "typer>=0.25.1",
     "watchfiles>=1.0.0",
     "httpx>=0.28",
+    "pillow-heif>=1.8.1",
 ]
 
 [project.scripts]

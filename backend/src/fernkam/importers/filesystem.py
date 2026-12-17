@@ -18,7 +18,7 @@ from fernkam.sql_util import in_ids
 from fernkam.config import get_settings
 from fernkam.db.models.photos import Face, Photo, PhotoTag, Tag
 from fernkam.media_types import ALL_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, media_type_for  # noqa: F401 (re-exported for existing importers)
-from fernkam.metadata_sync import read_file_metadata_async, read_many_metadata_async
+from fernkam.metadata_sync import read_file_metadata_async, read_many_metadata_async, region_to_box
 from fernkam.sync_merge import Merge, ensure_tag_path, file_state, file_tag_paths, load_states, ltree_label
 from fernkam.sync_merge import apply as apply_merge
 from fernkam.sync_merge import record_outside_change
@@ -860,10 +860,8 @@ async def import_new_photo(
             nw, nh = f.get("nw", 0), f.get("nh", 0)
             if not (nw and nh):
                 continue
-            px = int((cx - nw / 2) * img_w)
-            py = int((cy - nh / 2) * img_h)
-            pw = int(nw * img_w)
-            ph = int(nh * img_h)
+            px, py, pw, ph = region_to_box(cx, cy, nw, nh, metadata.get("orientation"),
+                                           img_w, img_h, metadata.get("region_dims"))
             name = (f.get("name") or "").strip()
             person_tag_id = None
             if name:

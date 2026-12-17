@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from sqlalchemy import func, select, update
 
 from fernkam.background import spawn
 from fernkam.api.deps import DB
 from fernkam.db.models.photos import Face, Photo
+from fernkam.services.photo_query import in_album
 from fernkam.thumbnails import thumb_cache_path
 
 logger = logging.getLogger(__name__)
@@ -77,27 +78,25 @@ async def sync_status(db: DB) -> dict:
 
 
 @router.post("/backfill-thumbnails")
-async def backfill_thumbnails(db: DB) -> dict:
-    """Generate DB thumbnails for every photo that doesn't have them yet.
+async def backfill_thumbnails(db: DB, album_path: str = Query(""), redo: bool = Query(False)) -> dict:
+    """Generate thumbnails for every photo that doesn't have them yet; with redo,
+    delete and remake them all. album_path: that folder and the folders in it.
 
     Runs as a cancellable background task over the full backlog. Progress via /sync/tasks.
     """
     import asyncio
     from fernkam.task_manager import fmt_eta, task_manager
-    from sqlalchemy import text
 
     rows = (await db.execute(
-        text("""
-            SELECT p.id, p.album_path, p.filename
-            FROM photos p
-            WHERE p.status = 1 AND p.media_type = 'image'
-        """),
+        select(Photo.id, Photo.album_path, Photo.filename)
+        .where(Photo.status == 1, Photo.media_type == "image", in_album(Photo.album_path, album_path))
     )).fetchall()
     # Thumbnails live on disk now, so "missing" is a filesystem check rather
     # than a NOT EXISTS against photo_thumbnails.
-    rows = [r for r in rows if not thumb_cache_path(r.id, "md").exists()]
+    if not redo:
+        rows = [r for r in rows if not thumb_cache_path(r.id, "md").exists()]
     if not rows:
-        return {"task_id": None, "queued": 0, "message": "No photos missing thumbnails"}
+        return {"task_id": None, "queued": 0, "message": "No photos here" if redo else "No photos missing thumbnails"}
 
     task_id = await task_manager.create_task(
         "backfill_thumbnails", f"Queued {len(rows):,} photos for thumbnail backfill…"
@@ -106,7 +105,8 @@ async def backfill_thumbnails(db: DB) -> dict:
     async def run_backfill() -> None:
         import time as _time
         from fernkam.db.session import async_session_factory
-        from fernkam.thumbnails import generate_thumbnail_bytes, write_thumbnail_to_disk, photo_disk_path
+        from fernkam.thumbnails import (delete_thumbnails_from_disk, generate_thumbnail_bytes,
+                                        photo_disk_path, write_thumbnail_to_disk)
 
         t_start = _time.time()
         total = len(rows)
@@ -119,6 +119,9 @@ async def backfill_thumbnails(db: DB) -> dict:
                 task = await task_manager.get_task(task_id)
                 if task and task.status == "cancelled":
                     break
+                if redo:   # every size goes, so none is left from the old picture
+                    await loop.run_in_executor(None, delete_thumbnails_from_disk,
+                                               [r.id for r in rows[batch_start: batch_start + BATCH]])
                 for row in rows[batch_start: batch_start + BATCH]:
                     src = photo_disk_path(row.album_path, row.filename)
                     try:
@@ -155,21 +158,24 @@ async def backfill_thumbnails(db: DB) -> dict:
 
 
 @router.post("/backfill-crops")
-async def backfill_crops(db: DB) -> dict:
-    """Generate DB face crops for every face that doesn't have crop_data yet.
+async def backfill_crops(db: DB, album_path: str = Query(""), redo: bool = Query(False)) -> dict:
+    """Generate DB face crops for every face that doesn't have crop_data yet; with
+    redo, remake them all. album_path: that folder and the folders in it.
 
     Runs as a cancellable background task over the full backlog. Progress via /sync/tasks.
     """
     import asyncio
     from fernkam.task_manager import fmt_eta, task_manager
 
-    rows = (await db.execute(
-        select(Face.id, Face.photo_id, Face.x, Face.y, Face.w, Face.h)
-        .where(Face.crop_data.is_(None))
-        .where(Face.x.isnot(None))
-    )).fetchall()
+    q = (select(Face.id, Face.photo_id, Face.x, Face.y, Face.w, Face.h)
+         .join(Photo, Photo.id == Face.photo_id)
+         .where(Face.x.isnot(None), in_album(Photo.album_path, album_path))
+         .order_by(Face.photo_id))   # a photo's faces in a row: decoded once
+    if not redo:
+        q = q.where(Face.crop_data.is_(None))
+    rows = (await db.execute(q)).fetchall()
     if not rows:
-        return {"task_id": None, "queued": 0, "message": "No faces missing crops"}
+        return {"task_id": None, "queued": 0, "message": "No faces here" if redo else "No faces missing crops"}
 
     task_id = await task_manager.create_task(
         "backfill_crops", f"Queued {len(rows):,} faces for crop backfill…"
@@ -179,6 +185,7 @@ async def backfill_crops(db: DB) -> dict:
         import time as _time
         import cv2
         from fernkam.db.session import async_session_factory
+        from fernkam.face_processor import decode_image
         from fernkam.thumbnails import photo_disk_path
 
         t_start = _time.time()
@@ -188,11 +195,16 @@ async def backfill_crops(db: DB) -> dict:
         # full Photo ORM entities — this backlog can span tens of thousands of
         # distinct photos, held for the whole (potentially hours-long) run.
         photo_cache: dict[int, tuple[str, str]] = {}
+        decoded: dict = {}   # the current photo's pixels only
         BATCH = 50
         loop = asyncio.get_event_loop()
 
         def _make_crop(src_path, x, y, w, h) -> bytes | None:
-            img = cv2.imread(str(src_path))
+            # The same decode face detection used (HEIC, 16-bit TIFF), so the box fits.
+            if src_path not in decoded:
+                decoded.clear()
+                decoded[src_path] = decode_image(src_path)
+            img = decoded[src_path]
             if img is None:
                 return None
             h_img, w_img = img.shape[:2]

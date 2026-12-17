@@ -11,6 +11,7 @@ from sqlalchemy import false, select, text
 from fernkam.background import spawn
 from fernkam.api.deps import DB
 from fernkam.db.models.photos import Photo
+from fernkam.services.photo_query import in_album
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -42,7 +43,7 @@ def _county(geo: dict, hit, with_counties: bool):
     return "" if with_counties else None
 
 
-async def geocode_pending(db, force: bool = False, limit: int = 0, progress=None) -> int:
+async def geocode_pending(db, force: bool = False, limit: int = 0, progress=None, album_path: str = "") -> int:
     """Fill country / state / city / county for live photos with GPS not looked up yet (every one
     with GPS when force): the Geocode button, and each library scan for what it brought in. Offline,
     so a few thousand take a second. The town is the nearest listed one (reverse_geocoder); inside
@@ -56,6 +57,7 @@ async def geocode_pending(db, force: bool = False, limit: int = 0, progress=None
         select(Photo.id, Photo.latitude, Photo.longitude)
         .where(Photo.status == 1)
         .where(Photo.latitude.is_not(None))
+        .where(in_album(Photo.album_path, album_path))
         .order_by(Photo.id)
     )
     if not force:
@@ -108,6 +110,7 @@ async def geocode_stats(db: DB) -> dict:
 async def run_geocoding(
     limit: int = Query(0, ge=0, description="Max photos to geocode (0=all pending)"),
     force: bool = Query(False, description="Re-geocode already geocoded photos"),
+    album_path: str = Query("", description="Only this folder and the folders in it"),
 ) -> dict:
     """Offline reverse geocoding via bundled GeoNames dataset (~100K lookups/s)."""
     from fernkam.task_manager import task_manager
@@ -121,7 +124,7 @@ async def run_geocoding(
                 async def progress(done: int, total: int) -> None:
                     await task_manager.update_task(task_id, message=f"Geocoded {done}/{total}…",
                                                    progress={"done": done, "total": total})
-                done = await geocode_pending(bg_db, force, limit, progress)
+                done = await geocode_pending(bg_db, force, limit, progress, album_path)
                 await task_manager.update_task(
                     task_id, status="completed",
                     message=f"Done: {done} photos geocoded",

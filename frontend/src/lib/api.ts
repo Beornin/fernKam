@@ -512,12 +512,17 @@ export const api = {
         .then(r => okJson<{ ok: boolean; filename: string }>(r)),
   },
   semantic: {
-    status: () => get<{ embedded: number; total: number; remaining: number }>('/api/semantic/status'),
-    embed: (params?: { limit?: number }) =>
-      fetch(`/api/semantic/embed${params?.limit ? `?limit=${params.limit}` : ''}`, { method: 'POST' })
+    status: () => get<{
+      embedded: number; total: number; remaining: number; search_model: string;
+      models: { key: string; label: string; indexed: number; missing: number }[];
+    }>('/api/semantic/status'),
+    /** Index with every model in use: missing photos, or with redo all; optionally one folder. */
+    embed: (params?: { album_path?: string; redo?: boolean }) =>
+      fetch(`/api/semantic/embed?${new URLSearchParams(Object.entries(params ?? {})
+        .filter(([, v]) => v !== undefined && v !== '').map(([k, v]) => [k, String(v)]))}`, { method: 'POST' })
         .then(r => okJson<{ task_id: string | null; queued: number; message: string }>(r)),
     search: (params: { q: string; limit?: number; min_score?: number }, signal?: AbortSignal) =>
-      get<{ query: string; count: number; results: SemanticHit[] }>('/api/semantic/search', params, signal),
+      get<{ query: string; count: number; results: SemanticHit[]; model: string }>('/api/semantic/search', params, signal),
     similar: (photoId: number, params?: { limit?: number; min_score?: number }) =>
       get<{ photo_id: number; results: SemanticHit[] }>(`/api/semantic/similar/${photoId}`, params),
     suggestTags: (photoId: number, params?: { k?: number; min_score?: number; limit?: number }) =>
@@ -735,6 +740,9 @@ export const api = {
       fetch('/api/sync/backfill-thumbnails', { method: 'POST' }).then(r => r.json() as Promise<{ task_id: string | null; queued: number; message: string }>),
     backfillCrops: () =>
       fetch('/api/sync/backfill-crops', { method: 'POST' }).then(r => r.json() as Promise<{ task_id: string | null; queued: number; message: string }>),
+    rebuild: (steps: string[], album_path: string) =>
+      fetch('/api/sync/rebuild', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ steps, album_path }) })
+        .then(r => okJson<{ task_id: string; steps: string[] }>(r)),
     dbStats: () =>
       get<{
         db_size_bytes: number;

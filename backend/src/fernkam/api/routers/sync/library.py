@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from pydantic import BaseModel
 from sqlalchemy import select
 
@@ -26,9 +26,11 @@ class ScanFacesRequest(BaseModel):
 
     - album_path: limit to photos under this album path (NULL = entire library).
     - limit: max number of photos to process this run; 0 means all.
+    - redo: scanned ones too (faces already found are kept; see _detect_and_suggest).
     """
     album_path: Optional[str] = None
     limit: int = 0
+    redo: bool = False
 
 
 @router.get("/library-root")
@@ -276,8 +278,9 @@ async def start_library_scan(custom_path: Optional[str] = None, label: Optional[
 
 
 @router.post("/backfill-video-duration")
-async def backfill_video_duration(db: DB) -> dict:
-    """Probe duration for all videos that have duration_secs IS NULL.
+async def backfill_video_duration(db: DB, album_path: str = Query(""), redo: bool = Query(False)) -> dict:
+    """Probe duration for all videos that have duration_secs IS NULL; with redo, every
+    video. album_path: that folder and the folders in it.
 
     Runs in background; returns a task_id immediately.
     """
@@ -288,13 +291,16 @@ async def backfill_video_duration(db: DB) -> dict:
     from fernkam.thumbnails import photo_disk_path, probe_video_duration
     from sqlalchemy import select as _sel, update as _up
 
-    rows = (await db.execute(
+    q = (
         _sel(_Photo.id, _Photo.album_path, _Photo.filename)
         .where(_Photo.status == 1)
         .where(_Photo.media_type == "video")
-        .where(_Photo.duration_secs.is_(None))
+        .where(in_album(_Photo.album_path, album_path))
         .order_by(_Photo.id)
-    )).fetchall()
+    )
+    if not redo:
+        q = q.where(_Photo.duration_secs.is_(None))
+    rows = (await db.execute(q)).fetchall()
     total = len(rows)
     task_id = await task_manager.create_task(
         "backfill_video_duration",
@@ -353,9 +359,10 @@ async def scan_faces(db: DB, request: ScanFacesRequest) -> dict:
         select(Photo.id)
         .where(Photo.status == 1)
         .where(Photo.media_type == "image")
-        .where(Photo.faces_scanned_at.is_(None))
         .where(outside_prep())
     )
+    if not request.redo:
+        q = q.where(Photo.faces_scanned_at.is_(None))
     if request.album_path:
         q = q.where(in_album(Photo.album_path, request.album_path))
     q = q.order_by(Photo.id.asc())
@@ -364,7 +371,8 @@ async def scan_faces(db: DB, request: ScanFacesRequest) -> dict:
 
     photo_ids = [r[0] for r in (await db.execute(q)).fetchall()]
     if not photo_ids:
-        return {"task_id": None, "queued": 0, "message": "No unscanned photos"}
+        return {"task_id": None, "queued": 0, "message": "No photos to scan for faces (prep folders are skipped)"
+                if request.redo else "No unscanned photos"}
 
     import os as _os
     task_id = await task_manager.create_task(
@@ -410,13 +418,14 @@ async def scan_faces(db: DB, request: ScanFacesRequest) -> dict:
                         message=f"Scanning faces… {batch_start + len(batch)}/{len(photo_ids)} ({face_count} found)",
                     )
 
+                confirmed_n = 0
                 try:
-                    await task_manager.update_task(task_id, message="Auto-confirming faces…")
-                    sweep_result = await _auto_confirm_sweep(bg_db)
-                    confirmed_n = sweep_result.get("confirmed", 0)
+                    if face_count:   # the sweep goes over every face in the library: minutes, for nothing new
+                        await task_manager.update_task(task_id, message="Auto-confirming faces…")
+                        sweep_result = await _auto_confirm_sweep(bg_db)
+                        confirmed_n = sweep_result.get("confirmed", 0)
                 except Exception as se:
                     print(f"[SCAN-FACES] Sweep error: {se}", flush=True)
-                    confirmed_n = 0
 
                 t_total = _time.time() - t_start
                 ms_per = (t_total / max(1, len(photo_ids))) * 1000.0

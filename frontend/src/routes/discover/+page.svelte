@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Phase 2 UI: semantic search, visual near-duplicates, and kNN tag
-	// suggestions. All three read the one CLIP embedding column, so they share
-	// a results grid — PhotoGrid is reused as-is rather than reimplemented.
+	// suggestions, sharing one results grid. Text search uses SigLIP 2 when it is
+	// indexed (CLIP otherwise); similar photos and suggestions use CLIP.
 	import { api, type PhotoSummary, type SemanticHit, type TagSuggestion } from '$lib/api';
 	import PhotoGrid from '$lib/components/PhotoGrid.svelte';
 	import PhotoLightbox from '$lib/components/PhotoLightbox.svelte';
@@ -19,7 +19,7 @@
 	let selectedIds = $state(new Set<number>());
 	let lightboxPhoto = $state<PhotoSummary | null>(null);
 
-	let status = $state<{ embedded: number; total: number; remaining: number } | null>(null);
+	let status = $state<{ embedded: number; total: number; remaining: number; search_model: string } | null>(null);
 	let embedding = $state(false);
 
 	// Tag suggestions for the single selected photo.
@@ -53,7 +53,7 @@
 		if (!q || searching) return;
 		searching = true; error = null; mode = 'text'; similarTo = null;
 		try {
-			const res = await api.semantic.search({ q, limit: 200 });
+			const res = await api.semantic.search({ q, limit: 1000 });
 			ingest(res.results);
 			searched = true;
 		} catch (e) {
@@ -143,7 +143,7 @@
 			<h1 class="text-sm font-semibold text-zinc-200">Discover</h1>
 			{#if status}
 				<span class="text-[11px] text-zinc-500 ml-2">
-					{status.embedded.toLocaleString()} / {status.total.toLocaleString()} photos indexed ({pct}%)
+					{status.embedded.toLocaleString()} / {status.total.toLocaleString()} photos indexed ({pct}%) · searching with {status.search_model}
 				</span>
 				{#if status.remaining > 0}
 					<button onclick={startEmbedding} disabled={embedding}

@@ -88,100 +88,179 @@ async def embed_rows(bdb, rows, on_progress=None, is_cancelled=None) -> tuple[in
     return ok, skipped
 
 
+# Discover's text search. Measured 2026-12-16 on 15 searches with known answers (scene
+# folders, approved species): right photos in the top 100 went from 250 to 314 on scenes and
+# 600 to 692 on wildlife against CLIP. Merging CLIP's or BioCLIP 2's ranking in lowered both.
+SEARCH_MODEL = "siglip2_512"
+
+
+async def _in_use(db, key: str) -> bool:
+    """A model has vectors in the library, so the user indexed with it."""
+    return bool((await db.execute(_sql(
+        f"SELECT EXISTS (SELECT 1 FROM photo_embeddings WHERE model = '{key}')"))).scalar())
+
+
+async def _search_key(db) -> str:
+    """SigLIP 2 when it has its text part and vectors, else CLIP."""
+    from fernkam import embed_models as em
+    if em.text_installed(SEARCH_MODEL) and await _in_use(db, SEARCH_MODEL):
+        return SEARCH_MODEL
+    return "clip"
+
+
+async def _index_keys(db) -> list[str]:
+    """What an indexing run fills in: CLIP (downloaded on first use, as Tag Review's Models
+    panel has always done through this endpoint), and every model the user has indexed with.
+    Installing a new model is that panel's job."""
+    from fernkam import embed_models as em
+    return ["clip"] + [k for k in em.MODELS if em.installed(k) and await _in_use(db, k)]
+
+
+def _label(key: str) -> str:
+    from fernkam import embed_models as em
+    return "CLIP" if key == "clip" else em.MODELS[key].label
+
+
 @router.get("/status")
 async def embed_status(db: DB) -> dict:
-    row = (await db.execute(_sql("""
-        SELECT COUNT(*) FILTER (WHERE embedding_v IS NOT NULL) AS done,
-               COUNT(*) FILTER (WHERE status = 1) AS total
-        FROM photos
-    """))).first()
-    done, total = int(row[0] or 0), int(row[1] or 0)
-    return {"embedded": done, "total": total, "remaining": max(0, total - done)}
+    """Photos indexed per model. The top-level numbers are for the model Discover searches with."""
+    from fernkam import embed_index
+    total = int((await db.execute(_sql(
+        "SELECT count(*) FROM photos WHERE status = 1 AND media_type IN ('image', 'video')"))).scalar_one())
+    counts = await embed_index.indexed_counts(db)
+    keys = await _index_keys(db)
+    models = [{"key": k, "label": _label(k), "indexed": counts.get(k, 0),
+               "missing": max(0, total - counts.get(k, 0))} for k in keys]
+    search = await _search_key(db)
+    done = counts.get(search, 0)
+    return {"embedded": done, "total": total, "remaining": max(0, total - done),
+            "search_model": _label(search), "models": models}
 
 
 @router.post("/embed")
-async def embed_photos(db: DB, limit: Optional[int] = Query(None, ge=1)) -> dict:
-    """Backfill CLIP embeddings for photos that lack one. Cancellable task."""
+async def embed_photos(
+    db: DB,
+    album_path: Optional[str] = Query(None, description="Only this folder and the folders in it"),
+    redo: bool = Query(False, description="Index photos that already have vectors again"),
+) -> dict:
+    """Index photos for Discover and Tag Review with every model in use, in one task.
+    Photos without vectors only, or with redo all of them (the scan already redoes photos
+    whose picture changed). One cancellable task, one model after another."""
+    from fernkam import embed_index, embed_models as em
     from fernkam.task_manager import fmt_eta, task_manager
 
-    q = """
-        SELECT id, album_path, filename FROM photos
-        WHERE status = 1 AND embedding_v IS NULL AND media_type IN ('image', 'video')
-        ORDER BY id
-    """
-    if limit:
-        q += f" LIMIT {int(limit)}"
-    rows = (await db.execute(_sql(q))).fetchall()
-    if not rows:
-        return {"task_id": None, "queued": 0, "message": "All photos already embedded"}
+    scope, params = "p.status = 1 AND p.media_type IN ('image', 'video')", {}
+    if album_path:
+        folder = album_path.strip("/")
+        like = folder.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        scope += " AND (p.album_path = :ap OR p.album_path LIKE :ap_like)"
+        params = {"ap": folder, "ap_like": like + "/%"}
+    jobs = []
+    for key in await _index_keys(db):
+        missing = "" if redo else (
+            " AND p.embedding_v IS NULL" if key == "clip" else
+            f" AND NOT EXISTS (SELECT 1 FROM photo_embeddings e WHERE e.photo_id = p.id AND e.model = '{key}')")
+        rows = [tuple(r) for r in (await db.execute(_sql(
+            f"SELECT p.id, p.album_path, p.filename FROM photos p WHERE {scope}{missing} ORDER BY p.id"),
+            params)).all()]
+        if rows:
+            jobs.append((key, rows))
+    if not jobs:
+        where = f" in {album_path.strip('/')}: no photos there, or" if album_path else ":"
+        return {"task_id": None, "queued": 0, "message": f"Nothing to index{where} every photo has its vectors"}
 
+    queued = sum(len(r) for _, r in jobs)
     task_id = await task_manager.create_task(
-        "embed_photos", f"Queued {len(rows):,} photos for CLIP embedding…"
-    )
+        "embed_photos", f"Queued {queued:,} photo indexings ({', '.join(_label(k) for k, _ in jobs)})…")
 
     async def _run() -> None:
         import time
         from fernkam.db.session import async_session_factory
 
-        t0 = time.time()
-        total = len(rows)
-
         async def is_cancelled() -> bool:
             task = await task_manager.get_task(task_id)
             return bool(task and task.status == "cancelled")
 
-        async def on_progress(done: int, ok: int, skipped: int) -> None:
-            rate = done / max(time.time() - t0, 0.001)
-            eta = int((total - done) / rate) if rate > 0 else 0
-            await task_manager.update_task(
-                task_id,
-                message=f"Embedding… {done:,}/{total:,} ({ok:,} ok, {skipped} skipped · {rate:.0f}/s · ETA {fmt_eta(eta)})",
-                progress={"done": done, "total": total, "ok": ok, "skipped": skipped},
-            )
-
+        done_by, unreadable = [], 0
         try:
             async with async_session_factory() as bdb:
-                ok, skipped = await embed_rows(bdb, rows, on_progress=on_progress, is_cancelled=is_cancelled)
+                for n, (key, rows) in enumerate(jobs, 1):
+                    t0, total, label = time.time(), len(rows), _label(key)
+
+                    async def on_progress(done: int, ok: int, skipped: int) -> None:
+                        rate = done / max(time.time() - t0, 0.001)
+                        await task_manager.update_task(
+                            task_id,
+                            message=f"Indexing with {label} ({n} of {len(jobs)})… {done:,}/{total:,} "
+                                    f"· {rate:.0f}/s · ETA {fmt_eta(int((total - done) / max(rate, 0.001)))}",
+                            progress={"done": done, "total": total, "ok": ok, "skipped": skipped})
+
+                    if key == "clip":
+                        ok, skipped = await embed_rows(bdb, rows, on_progress, is_cancelled)
+                    else:
+                        try:
+                            ok, skipped = await embed_index.embed_photo_rows(bdb, key, rows, on_progress, is_cancelled)
+                        finally:
+                            em.release(key)   # give the GPU back, e.g. to the vision double-check
+                    done_by.append(f"{label} {ok:,}")
+                    unreadable = max(unreadable, skipped)
+                    if await is_cancelled():
+                        return
             await task_manager.update_task(
                 task_id, status="completed",
-                message=f"Embedded {ok:,} photos ({skipped} unreadable) in {time.time()-t0:.0f}s",
-                progress={"done": total, "total": total, "ok": ok, "skipped": skipped},
-            )
+                message=f"Indexed: {', '.join(done_by)}" + (f" ({unreadable} unreadable)" if unreadable else ""))
         except Exception as exc:  # noqa: BLE001
             logger.exception("embed task failed")
-            await task_manager.update_task(task_id, status="failed", message=str(exc))
+            await task_manager.update_task(task_id, status="failed", message=str(exc)[:500])
 
     spawn(_run(), name=f"fernkam-embed-{task_id}")
-    return {"task_id": task_id, "queued": len(rows), "message": "running"}
+    return {"task_id": task_id, "queued": queued, "message": "running"}
 
 
 @router.get("/search")
 async def semantic_search(
     db: DB,
     q: str = Query(..., min_length=1),
-    limit: int = Query(100, ge=1, le=500),
+    limit: int = Query(1000, ge=1, le=2000),
     min_score: float = Query(0.20, ge=0.0, le=1.0),
 ) -> dict:
-    """Free-text -> photos, via CLIP. Finds untagged photos by what is in them."""
-    from fernkam import clip_embed as ce
+    """Free-text -> photos, by what is in them, so it finds untagged photos too."""
+    from fernkam import clip_embed as ce, embed_index, embed_models as em
 
     loop = asyncio.get_event_loop()
-    vec = await loop.run_in_executor(None, ce.embed_text, q)
-    rows = (await db.execute(_sql("""
+    key = await _search_key(db)
+    if key == "clip":
+        v = ce.to_pgvector(await loop.run_in_executor(None, ce.embed_text, q))
+        col, src, typ, has = "p.embedding_v", "photos p", "vector", "p.embedding_v IS NOT NULL"
+    else:
+        v = embed_index.pgvec((await loop.run_in_executor(None, em.embed_text, key, [q]))[0])
+        d = em.MODELS[key].dim
+        col, typ = f"e.v::vector({d})", f"vector({d})"
+        src = "photo_embeddings e JOIN photos p ON p.id = e.photo_id"
+        has = f"e.model = '{key}'"   # in WHERE: the cast fails on another model's length
+        # SigLIP 2's scores sit near 0.1 and don't compare across searches (nonsense text
+        # scores like "wedding"), so it returns its best `limit` with no cut-off.
+        min_score = -1.0
+    # Every photo, not the HNSW index: the index returns at most hnsw.ef_search rows (40 by
+    # default) and misses some true nearest. "kids with pumpkins" asked for 200, got 40, and the
+    # photo wanted was 52nd (2026-12-16). A full pass over 125k vectors: 0.43 s CLIP, 0.55 s SigLIP 2.
+    # ponytail: past ~1 s a search, go back to the index with tag_learning._hnsw_settings.
+    await db.execute(_sql("SET LOCAL enable_indexscan = off"))
+    rows = (await db.execute(_sql(f"""
         SELECT p.id, p.filename, p.album_path, p.taken_at, p.media_type, p.rating,
-               1 - (p.embedding_v <=> CAST(:v AS vector)) AS score
-        FROM photos p
-        WHERE p.embedding_v IS NOT NULL AND p.status = 1
-        ORDER BY p.embedding_v <=> CAST(:v AS vector)
+               1 - ({col} <=> CAST(:v AS {typ})) AS score
+        FROM {src}
+        WHERE {has} AND p.status = 1
+        ORDER BY {col} <=> CAST(:v AS {typ})
         LIMIT :lim
-    """), {"v": ce.to_pgvector(vec), "lim": limit})).fetchall()
+    """), {"v": v, "lim": limit})).fetchall()
     out = [
         {"id": r[0], "filename": r[1], "album_path": r[2],
          "taken_at": r[3].isoformat() if r[3] else None,
          "media_type": r[4], "rating": r[5], "score": round(float(r[6]), 4)}
         for r in rows if float(r[6]) >= min_score
     ]
-    return {"query": q, "count": len(out), "results": out}
+    return {"query": q, "count": len(out), "results": out, "model": _label(key)}
 
 
 @router.get("/similar/{photo_id}")
@@ -324,6 +403,8 @@ async def suggest_tags_bulk(
         "AND NOT EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.photo_id = p.id)"
         if untagged_only else ""
     )
+    from fernkam.tag_learning import _hnsw_settings
+    await _hnsw_settings(db, k)   # keep scanning past untagged neighbours: 41 votes, not 24, on a 2026-12 folder
     rows = (await db.execute(_sql(f"""
         WITH src AS (
             SELECT p.id, p.filename, p.embedding_v

@@ -217,8 +217,8 @@ async def serve_original(photo_id: int, db: DB) -> FileResponse | Response:
         except Exception as exc:
             raise HTTPException(422, f"Cannot decode RAW: {exc}")
 
-    # Browsers cannot render TIFF — transcode to JPEG on-the-fly.
-    if ext in (".tif", ".tiff"):
+    # Browsers cannot render TIFF or HEIC — transcode to JPEG on-the-fly.
+    if ext in (".tif", ".tiff", ".heic", ".heif"):
         try:
             from PIL import Image, ImageOps
             from io import BytesIO

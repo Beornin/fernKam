@@ -15,6 +15,7 @@ from fernkam.sql_util import in_ids
 from fernkam.api.deps import DB
 from fernkam.config import get_settings
 from fernkam.db.models.photos import Photo, Tag
+from fernkam.services.photo_query import in_album
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -56,8 +57,10 @@ def _dedup_tier(album_path: str) -> int:
 @router.post("/compute-hashes", response_model=dict)
 async def compute_missing_hashes(
     limit: int = Query(0, ge=0, description="Max photos to hash (0 = all)"),
+    album_path: str = Query("", description="Only this folder and the folders in it"),
+    redo: bool = Query(False, description="Hash photos that already have one again"),
 ) -> dict:
-    """Background task: compute sha256 for photos where it is NULL.
+    """Background task: compute sha256 for photos where it is NULL (every photo with redo).
 
     Returns a task_id immediately; poll /api/sync/tasks/<task_id> for progress.
     Typical throughput: 300–1000 files/s on SSD depending on file size.
@@ -77,10 +80,12 @@ async def compute_missing_hashes(
             async with _factory() as bg_db:
                 q = (
                     select(Photo.id, Photo.album_path, Photo.filename)
-                    .where(Photo.sha256.is_(None))
                     .where(Photo.status == 1)
+                    .where(in_album(Photo.album_path, album_path))
                     .order_by(Photo.id)
                 )
+                if not redo:
+                    q = q.where(Photo.sha256.is_(None))
                 if limit:
                     q = q.limit(limit)
                 rows = (await bg_db.execute(q)).fetchall()
@@ -106,6 +111,8 @@ async def compute_missing_hashes(
                             message=f"Hashed {done}/{total} ({errors} errors)…",
                             progress={"done": done, "errors": errors, "total": total},
                         )
+                        if (t := await task_manager.get_task(task_id)) and t.status == "cancelled":
+                            break
 
                 await bg_db.commit()
                 await task_manager.update_task(

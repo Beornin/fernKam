@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { Database, HardDrive, RefreshCw, ArrowRight, CheckCircle, AlertCircle, Loader2, FolderSearch, Gauge, Wrench } from '@lucide/svelte';
+	import { Database, HardDrive, RefreshCw, ArrowRight, CheckCircle, AlertCircle, Loader2, FolderSearch, Gauge, Wrench, Sparkles } from '@lucide/svelte';
 	import { api } from '$lib/api';
+	import { ask } from '$lib/dialog.svelte';
 	import { formatBytes } from '$lib/format';
 
 	let status = $state<{
@@ -69,7 +70,7 @@
 			await new Promise(r => setTimeout(r, 1500));
 			const { tasks } = await api.sync.tasks();
 			const t = tasks.find(x => x.id === taskId);
-			if (!t || t.status === 'completed' || t.status === 'failed') {
+			if (!t || (t.status !== 'running' && t.status !== 'pending')) {   // also cancelled
 				onDone(t ? t.message : 'Done');
 				break;
 			}
@@ -227,9 +228,80 @@
 		}
 	}
 
+	// ── Search index: every model's vectors, in one place ──
+	let index = $state<Awaited<ReturnType<typeof api.semantic.status>> | null>(null);
+	let indexFolder = $state('');
+	let indexing = $state(false);
+	let indexResult = $state<string | null>(null);
+
+	async function loadIndex() {
+		try { index = await api.semantic.status(); } catch { /* advisory */ }
+	}
+
+	async function runIndex(params: { album_path?: string; redo?: boolean }) {
+		if (params.redo && !params.album_path && !(await ask(
+			`Index all ${index?.total.toLocaleString() ?? ''} photos again with ${index?.models.length ?? 'every'} models? ` +
+			'This takes hours on the GPU. Only needed if pictures changed in ways a scan cannot see.'))) return;
+		indexing = true;
+		indexResult = null;
+		try {
+			const r = await api.semantic.embed(params);
+			if (!r.task_id) { indexResult = r.message; return; }
+			indexResult = 'Indexing… progress is in the status bar.';
+			await pollBgTask(r.task_id, (msg) => { indexResult = msg; });
+		} catch (e) {
+			indexResult = `Failed: ${e}`;
+		} finally {
+			indexing = false;
+			loadIndex();
+		}
+	}
+
+	// ── Rebuild: redo chosen kinds of data. Listed in the order the backend runs them. ──
+	const REBUILD: { key: string; label: string; help: string; whole?: boolean }[] = [
+		{ key: 'files', label: 'Files', help: 'Walks the folder: imports new files, re-reads changed ones, matches files moved or renamed outside fernKam by content, removes entries for files that are gone. New photos outside the prep folders get faces, search vectors and place names.' },
+		{ key: 'metadata', label: 'Metadata', help: "Re-reads each file's metadata with exiftool: date, camera, lens, GPS, orientation, size, rating, label, title, caption, tags. A value changed only in fernKam is kept; changed in both, the file's value wins. Files modified since the last read get a new fingerprint." },
+		{ key: 'hashes', label: 'Fingerprints', help: "Recomputes each file's SHA-256, used to find duplicates and to recognise files moved or renamed outside fernKam. Reads every byte of every file." },
+		{ key: 'thumbnails', label: 'Thumbnails', help: 'Deletes and remakes the cached thumbnails (4 sizes) of every photo. Not videos.' },
+		{ key: 'vectors', label: 'Search vectors', help: '' },
+		{ key: 'faces', label: 'Faces', help: 'Runs face detection again. Faces already found keep their names; new ones are added and matched to people. A face you deleted can come back. Skips RAW files and the prep folders (AA_RAW, AB_TO_SORT, AC_SORTED unless changed in .env).' },
+		{ key: 'crops', label: 'Face crops', help: "Re-cuts each face's small picture from the original file." },
+		{ key: 'matching', label: 'Face matching', whole: true, help: "Recomputes each person's face model from their confirmed faces, then confirms, suggests or ignores unconfirmed faces by similarity. Always the whole library." },
+		{ key: 'tags', label: 'Tag models', whole: true, help: 'Relearns every tag with enough approved photos from your Tag Review decisions and refreshes its suggestions. Also updates species status from GBIF (internet) and Camera tags. Always the whole library.' },
+		{ key: 'places', label: 'Place names', help: "Looks up country, state, county and city again from each photo's GPS. Offline." },
+		{ key: 'durations', label: 'Video lengths', help: "Reads each video's length again with ffprobe." },
+		{ key: 'stacks', label: 'Stacks', help: 'Regroups each RAW in a RAW/ subfolder with the JPG, TIFF and edited versions in the folder above whose names start the same.' },
+	];
+	let rebuildFolder = $state('');
+	let rebuildPick = $state<string[]>([]);
+	let rebuilding = $state(false);
+	let rebuildResult = $state<string | null>(null);
+	const vectorsHelp = $derived(
+		`Recomputes the vectors of ${index ? index.models.map(m => m.label).join(', ') : 'every model in use'}. ` +
+		'Used by Discover, similar photos, tag suggestions and Cull.');
+
+	async function runRebuild() {
+		const folder = rebuildFolder.trim();
+		const names = REBUILD.filter(s => rebuildPick.includes(s.key)).map(s => s.label).join(', ');
+		if (!folder && !(await ask(`Rebuild ${names} for all ${index?.total.toLocaleString() ?? ''} photos? This can take hours.`))) return;
+		rebuilding = true;
+		rebuildResult = null;
+		try {
+			const r = await api.sync.rebuild(rebuildPick, folder);
+			rebuildResult = 'Rebuilding… progress is in the status bar.';
+			await pollBgTask(r.task_id, (msg) => { rebuildResult = msg; });
+		} catch (e) {
+			rebuildResult = `Failed: ${e instanceof Error ? e.message : e}`;
+		} finally {
+			rebuilding = false;
+			loadIndex();
+		}
+	}
+
 	onMount(() => {
 		loadStatus();
 		loadDbStats();
+		loadIndex();
 	});
 </script>
 
@@ -269,6 +341,90 @@
 			<div class="mt-3 text-xs {rescanResult.startsWith('Failed') ? 'text-red-400' : 'text-emerald-400'}">
 				{rescanResult}
 			</div>
+		{/if}
+	</div>
+
+	<!-- Search index -->
+	<div class="bg-zinc-900 border border-zinc-800 rounded-xl p-6 mb-6">
+		<div class="flex items-center gap-3 mb-4">
+			<div class="p-2 bg-violet-500/10 rounded-lg">
+				<Sparkles size={20} class="text-violet-400" />
+			</div>
+			<h2 class="text-lg font-semibold text-zinc-100">Search index</h2>
+		</div>
+		<p class="text-sm text-zinc-400 mb-4">
+			What Discover, Tag Review and Cull compare pictures by, one set per model. Every scan indexes new
+			and changed photos by itself; use this to fill gaps, or to redo a folder. To add a model, use
+			Tag Review › Models.
+		</p>
+		{#if index}
+			<div class="grid grid-cols-[auto_auto_auto] gap-x-6 gap-y-1 text-sm mb-4 w-fit">
+				{#each index.models as m (m.key)}
+					<span class="text-zinc-300">{m.label}{#if m.label === index.search_model} <span class="text-[11px] text-violet-400">Discover</span>{/if}</span>
+					<span class="text-zinc-400 tabular-nums text-right">{m.indexed.toLocaleString()} indexed</span>
+					<span class="tabular-nums text-right {m.missing ? 'text-amber-400' : 'text-zinc-600'}">{m.missing.toLocaleString()} missing</span>
+				{/each}
+			</div>
+		{/if}
+		<div class="flex flex-wrap gap-2">
+			<button onclick={() => runIndex({})} disabled={indexing}
+				class="px-4 py-2 rounded-lg bg-violet-500 text-white font-medium hover:bg-violet-400 transition-colors disabled:opacity-50 flex items-center gap-2">
+				{#if indexing}<Loader2 size={16} class="animate-spin" />{:else}<Sparkles size={16} />{/if}
+				Index missing photos
+			</button>
+			<input bind:value={indexFolder} placeholder="Folder, e.g. Portfolio/Birds"
+				class="flex-1 min-w-48 px-3 py-2 text-sm bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-violet-500" />
+			<button onclick={() => runIndex({ album_path: indexFolder.trim(), redo: true })} disabled={indexing || !indexFolder.trim()}
+				title="Indexes every photo in this folder and the folders in it again, with every model"
+				class="px-4 py-2 rounded-lg bg-zinc-800 text-zinc-200 hover:bg-zinc-700 transition-colors disabled:opacity-50">
+				Re-index folder
+			</button>
+			<button onclick={() => runIndex({ redo: true })} disabled={indexing}
+				class="px-4 py-2 rounded-lg bg-zinc-800 text-zinc-400 hover:bg-zinc-700 transition-colors disabled:opacity-50">
+				Re-index everything
+			</button>
+		</div>
+		{#if indexResult}
+			<div class="mt-3 text-xs {indexResult.startsWith('Failed') ? 'text-red-400' : 'text-emerald-400'}">{indexResult}</div>
+		{/if}
+	</div>
+
+	<!-- Rebuild -->
+	<div class="bg-zinc-900 border border-zinc-800 rounded-xl p-6 mb-6">
+		<div class="flex items-center gap-3 mb-4">
+			<div class="p-2 bg-emerald-500/10 rounded-lg">
+				<RefreshCw size={20} class="text-emerald-400" />
+			</div>
+			<h2 class="text-lg font-semibold text-zinc-100">Rebuild</h2>
+		</div>
+		<p class="text-sm text-zinc-400 mb-4">
+			Redoes what is ticked, top to bottom, for a folder and the folders in it, or the whole library. One
+			task; cancel it from the status bar. Hover an item for what it does.
+		</p>
+		<input bind:value={rebuildFolder} placeholder="Folder, e.g. Portfolio/Birds (blank: whole library)"
+			class="w-full mb-4 px-3 py-2 text-sm bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-emerald-500" />
+		<div class="grid grid-cols-2 md:grid-cols-3 gap-x-6 gap-y-2 mb-4">
+			{#each REBUILD as s (s.key)}
+				<label title={s.key === 'vectors' ? vectorsHelp : s.help} class="flex items-center gap-2 text-sm text-zinc-300 cursor-pointer w-fit">
+					<input type="checkbox" value={s.key} bind:group={rebuildPick} class="accent-emerald-500" />
+					{s.label}
+					{#if s.whole}<span class="text-[11px] text-zinc-500">whole library</span>{/if}
+				</label>
+			{/each}
+		</div>
+		<div class="flex gap-2">
+			<button onclick={runRebuild} disabled={rebuilding || !rebuildPick.length}
+				class="px-4 py-2 rounded-lg bg-emerald-500 text-zinc-900 font-medium hover:bg-emerald-400 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2">
+				{#if rebuilding}<Loader2 size={16} class="animate-spin" />{:else}<RefreshCw size={16} />{/if}
+				Rebuild
+			</button>
+			<button onclick={() => (rebuildPick = rebuildPick.length === REBUILD.length ? [] : REBUILD.map(s => s.key))}
+				class="px-4 py-2 rounded-lg bg-zinc-800 text-zinc-300 hover:bg-zinc-700 transition-colors">
+				{rebuildPick.length === REBUILD.length ? 'None' : 'All'}
+			</button>
+		</div>
+		{#if rebuildResult}
+			<div class="mt-3 text-xs {rebuildResult.startsWith('Failed') || rebuildResult.startsWith('Rebuild stopped') ? 'text-red-400' : 'text-emerald-400'}">{rebuildResult}</div>
 		{/if}
 	</div>
 

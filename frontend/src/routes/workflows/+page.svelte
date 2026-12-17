@@ -2,6 +2,7 @@
 	import { ask } from '$lib/dialog.svelte';
 	import { Workflow, Play, CheckCircle, XCircle, Loader, ChevronDown, ChevronUp, Eye, Layers, HeartPulse } from '@lucide/svelte';
 	import { onMount } from 'svelte';
+	import { libraryVersionStore } from '$lib/stores';
 
 	// ---------------------------------------------------------------------------
 	// Types
@@ -178,7 +179,7 @@
 
 	const fmtGB = (b: number) => b >= 1e12 ? `${(b / 1e12).toFixed(1)} TB` : `${(b / 1e9).toFixed(0)} GB`;
 
-	onMount(async () => {
+	async function loadOverview() {
 		try {
 			const [p, h] = await Promise.all([
 				fetch('/api/workflows/pipeline').then(r => r.json()),
@@ -188,6 +189,17 @@
 			health = h;
 		} catch { /* overview is advisory; the workflows below still work */ }
 		finally { loadingOverview = false; }
+	}
+
+	// On open, after every workflow finishes (below), and when a scan or another page changes
+	// the library, so the counts never show what was there before a run.
+	onMount(loadOverview);
+	let seenVersion: number | null = null;
+	$effect(() => {
+		const v = $libraryVersionStore;
+		if (v === null) return;
+		if (seenVersion !== null && v !== seenVersion) loadOverview();
+		seenVersion = v;
 	});
 
 	async function runWorkflow(wf: WorkflowCard, dryRun = true) {
@@ -231,6 +243,7 @@
 				wf.status = data.status;
 				clearInterval(pollTimers[wf.id]);
 				delete pollTimers[wf.id];
+				loadOverview();
 			}
 		} catch { /* ignore transient errors */ }
 	}
