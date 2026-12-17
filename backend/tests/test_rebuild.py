@@ -54,6 +54,17 @@ def test_every_step_passes_real_values() -> None:
     assert sorted(called) == sorted(n for _, n in JOBS), called
 
 
+def test_pasted_disk_path_is_a_folder() -> None:
+    from fernkam.config import get_settings
+    from fernkam.services.photo_query import rel_album
+    root = get_settings().library_root.replace("/", "\\")
+    assert rel_album(root + "\\Portfolio\\Birds\\") == "Portfolio/Birds"
+    assert rel_album(root.lower() + "\\Portfolio") == "Portfolio"
+    assert rel_album("/Portfolio/Birds/") == "Portfolio/Birds"
+    assert rel_album(root) == ""
+
+
 if __name__ == "__main__":
     test_every_step_passes_real_values()
+    test_pasted_disk_path_is_a_folder()
     print("ok")

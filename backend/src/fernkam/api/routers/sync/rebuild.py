@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from fernkam.background import spawn
 from fernkam.api.deps import DB
 from fernkam.db.models.photos import Photo
-from fernkam.services.photo_query import in_album
+from fernkam.services.photo_query import in_album, rel_album
 
 router = APIRouter()
 
@@ -81,7 +81,9 @@ async def rebuild(db: DB, steps: list[str] = Body(...), album_path: str = Body("
     todo = [s for s in STEPS if s in steps]
     if not todo:
         raise HTTPException(400, "Tick at least one thing to rebuild")
-    folder = album_path.strip().replace("\\", "/").strip("/")
+    folder = rel_album(album_path)
+    if album_path.strip() and not folder:   # the library root typed in: no hours-long job unconfirmed
+        raise HTTPException(400, "That is the whole library: leave the folder blank to rebuild everything")
     if folder and not (await db.execute(select(func.count()).select_from(Photo).where(
             Photo.status == 1, in_album(Photo.album_path, folder)))).scalar():
         raise HTTPException(400, f"No photos in {folder}")

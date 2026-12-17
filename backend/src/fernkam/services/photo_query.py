@@ -154,10 +154,21 @@ def _search_clause(search: str):
     )
 
 
+def rel_album(path: str) -> str:
+    """A folder as fernKam stores it ("Portfolio/Birds"), also from a pasted disk path
+    ("<library root>\\Portfolio\\Birds"). The library root itself is ""."""
+    from fernkam.config import get_settings
+    p = (path or "").strip().replace("\\", "/").strip("/")
+    root = get_settings().library_root.replace("\\", "/").rstrip("/")
+    if p.lower() == root.lower():
+        return ""
+    return p[len(root) + 1:] if p.lower().startswith(root.lower() + "/") else p
+
+
 def in_album(column, album_path: str):
     """Rows in a folder and the folders inside it. Not a sibling whose name merely starts the
     same: "People/Sam" is not "People/Sam at Beach". "" or "/" is the whole library."""
-    p = album_path.strip("/")
+    p = rel_album(album_path)
     return or_(column == p, column.startswith(p + "/", autoescape=True)) if p else true()
 
 

@@ -1481,7 +1481,10 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
   3-photo folder with the 9 folder steps: all ran in order. The face scan's library-wide
   auto-confirm sweep took ~2.5 min there for no new faces; it now runs only when faces were
   found (4 s). The hash job now honours Cancel. `tests/test_rebuild.py` starts every step against
-  stand-ins and checks no FastAPI default leaks into a direct call.
+  stand-ins and checks no FastAPI default leaks into a direct call. A pasted disk path
+  (`D:\…\Portfolio`) gave "No photos in …": every folder filter now takes one (`rel_album` in
+  `in_album`), so it finds Portfolio's 10,168; the library root typed in is refused rather than
+  starting an unconfirmed whole-library job (Rebuild and Re-index folder).
 - **Ready to share** (2026-12-09). Every version of every file and every commit message was
   scanned for personal details and secrets: a personal test video and old local database
   passwords were found in early commits and removed from the whole history, along with paths

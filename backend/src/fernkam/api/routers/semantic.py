@@ -20,6 +20,7 @@ from sqlalchemy import text as _sql
 
 from fernkam.background import spawn
 from fernkam.api.deps import DB
+from fernkam.services.photo_query import rel_album
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -151,7 +152,9 @@ async def embed_photos(
 
     scope, params = "p.status = 1 AND p.media_type IN ('image', 'video')", {}
     if album_path:
-        folder = album_path.strip("/")
+        folder = album_path = rel_album(album_path)
+        if not folder:   # the library root typed in: no hours-long job unconfirmed
+            raise HTTPException(400, "That is the whole library: use Re-index everything")
         like = folder.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         scope += " AND (p.album_path = :ap OR p.album_path LIKE :ap_like)"
         params = {"ap": folder, "ap_like": like + "/%"}
