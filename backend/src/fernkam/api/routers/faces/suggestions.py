@@ -20,6 +20,7 @@ from ._helpers import (
     _resolve_person_min_dates,
     _resolve_sensitivity,
     _sensitivity_to_thresholds,
+    relearned,
 )
 
 router = APIRouter()
@@ -150,19 +151,24 @@ async def person_candidates(
     """Live k-NN candidate search for one person across the full unconfirmed+suggested
     pool — not limited to faces the nightly sweep already promoted to 'suggested'.
     Powers the person-centric Face Review grid (pick a person, see every plausible
-    match ranked by score, in one shot). A face in a photo where that person is already
-    confirmed is left out (a twins tag may repeat): one person, one face per photo.
+    match in one shot): first every face saved as suggested for them (the number beside their
+    name in Face Review), then the other look-alikes. A face saved under another name is left to that
+    person's grid, so the grid and the photo viewer never name different people. A face in a
+    photo where that person is already confirmed is left out too (a twins tag may repeat):
+    one person, one face per photo. Faces just confirmed are learned from first, so the scores count them.
     """
     from sqlalchemy import text as _sql
 
-    centroid_count = (await db.execute(_sql(
+    await relearned(person_tag_id)
+    centroid_count =(await db.execute(_sql(
         "SELECT count(*) FROM person_centroids WHERE person_tag_id = :ptid AND embedding_v IS NOT NULL"
     ), {"ptid": person_tag_id})).scalar_one()
 
     tag_name = (await db.execute(select(Tag.name).where(Tag.id == person_tag_id))).scalar_one_or_none()
-    skip = "" if is_twins(tag_name) else (   # e.g. the other copies of a face in a collage
-        "AND NOT EXISTS (SELECT 1 FROM faces cf WHERE cf.photo_id = faces.photo_id "
-        "AND cf.status = 'confirmed' AND cf.person_tag_id = :ptid)")
+    skip = "AND coalesce(person_tag_id, :ptid) = :ptid "   # not saved as someone else
+    if not is_twins(tag_name):   # e.g. the other copies of a face in a collage
+        skip += ("AND NOT EXISTS (SELECT 1 FROM faces cf WHERE cf.photo_id = faces.photo_id "
+                 "AND cf.status = 'confirmed' AND cf.person_tag_id = :ptid)")
 
     params = {"ptid": person_tag_id, "min_score": min_score, "limit": limit}
     if centroid_count > 0:
@@ -179,8 +185,8 @@ async def person_candidates(
                 WHERE person_tag_id = :ptid AND embedding_v IS NOT NULL
             ) pc
             GROUP BY c.id, c.photo_id, c.status
-            HAVING MAX(1 - (c.embedding_v <=> pc.embedding_v)) >= :min_score
-            ORDER BY score DESC
+            HAVING MAX(1 - (c.embedding_v <=> pc.embedding_v)) >= :min_score OR c.status = 'suggested'
+            ORDER BY (c.status = 'suggested') DESC, score DESC
             LIMIT :limit
         """)
     else:
@@ -199,8 +205,8 @@ async def person_candidates(
             FROM cand c
             CROSS JOIN ref
             GROUP BY c.id, c.photo_id, c.status
-            HAVING MAX(1 - (c.embedding_v <=> ref.embedding_v)) >= :min_score
-            ORDER BY score DESC
+            HAVING MAX(1 - (c.embedding_v <=> ref.embedding_v)) >= :min_score OR c.status = 'suggested'
+            ORDER BY (c.status = 'suggested') DESC, score DESC
             LIMIT :limit
         """)
     rows = (await db.execute(q, params)).fetchall()
@@ -278,7 +284,7 @@ async def auto_confirm_all_faces(
         async with _session_factory() as bg_db:
             try:
                 pass_num = 0
-                totals = {"confirmed": 0, "ignored": 0, "suggested": 0, "scored": 0}
+                totals = {"confirmed": 0, "ignored": 0, "suggested": 0, "cleared": 0, "scored": 0}
                 rebuild_person_ids: set = set()
                 while True:
                     pass_num += 1
@@ -311,7 +317,7 @@ async def auto_confirm_all_faces(
                     message=(
                         f"Done ({pass_num} pass{'es' if pass_num > 1 else ''}): "
                         f"{totals['confirmed']} confirmed, {totals['ignored']} ignored, "
-                        f"{totals['suggested']} queued for review"
+                        f"{totals['suggested']} queued for review, {totals['cleared']} old names removed"
                     ),
                 )
             except Exception as exc:  # noqa: BLE001

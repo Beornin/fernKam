@@ -1664,6 +1664,38 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
   component, so every naming spot has it. Checked in the browser with writes blocked: "Ed" shows
   Create and Enter assigns nothing, a full existing name shows no Create, Enter still picks the
   start of a name.
+- **Face Review and the photo viewer name the same person** (2026-12-21). A person's grid listed
+  every unreviewed face at least 35% like them, so a tile could open to a box naming someone else
+  (1,222 of 3,044 tiles). The grid now leaves a face saved under another name to that person, and
+  the sweep takes a saved name off when no one passes the suggest threshold (a closer match still
+  replaces it, as before). The sweep also runs at the end of a scan, not only from Auto Sweep.
+  Rehearsed on the live library and rolled back: 4,129 saved names to 2,407 (1,722 removed) in
+  41 s, none left that is not the closest match at 50% or more, nothing newly confirmed; searches
+  by person, which count saved names, go from 56,498 matches to 54,781. 48 of 48 test files; in the
+  app, 399 tiles across the 14 people listed opened to the same name or none.
+- **Face Review selects several faces at once** (2026-12-21). Click a face, press and drag across a
+  run, Shift-click to extend, Ctrl+A, Esc; a bar at the bottom then confirms them, gives them to
+  someone else, skips, ignores or deletes. A confirm sends one face per photo and leaves the other
+  alone (Confirm all used to mark it ignored). The same drag leaves faces out of an Unknown faces
+  group, where Ctrl+A now takes them all (it acted as A and confirmed the group). Checked at
+  1400x900 with saving blocked: drags, Shift-click, Ctrl+A over 371 faces, one face sent for two
+  on one photo, the database unchanged. Not on the Confirmed or Recently auto-confirmed lists.
+- **Face Review's numbers match** (2026-12-22). The number beside a name counts the faces saved
+  as suggested; the grid showed every look-alike at 35% or more (383 against 233 for one person,
+  a capped 500 against 1,825 for another). The grid now lists the suggested faces first under a
+  heading with that number, then the other look-alikes. The number refreshes after a ✓, Ignore or
+  Delete too (only a bulk confirm did), and an emptied grid fetches the next ones. Checked against
+  the live library: the first block matches the number for all 13 people listed.
+- **Accepting a face sticks, and the grid learns from it** (2026-12-22). A matching sweep (32-123 s)
+  lists its faces at the start and wrote over whatever was accepted or ignored since: 190 hand
+  confirms sat as "suggested" again. Every such write now touches only faces still unreviewed. After
+  a ✓, a bulk confirm or closing the viewer, each tile's % is asked for again once the person is
+  relearned (5 s for 15,971 confirmed faces, grid 0.6 s); confirms made meanwhile share one more run,
+  and tiles stay where they are (new ones join at the end; skipped ones stay away). With 2 or 3
+  confirmed faces a person was matched on one of them (5 people): the averaging stopped before it
+  averaged. The Confirmed tab reloads each time it is opened and the menu count follows a save.
+  `test_face_sweep.py`; 48 of 48 test files; at 1400x900 with saves stubbed, one ✓ updated 490 of
+  490 tiles and a bulk confirm 487, none moved.
 - **Ready to share** (2026-12-09). Every version of every file and every commit message was
   scanned for personal details and secrets: a personal test video and old local database
   passwords were found in early commits and removed from the whole history, along with paths

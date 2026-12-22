@@ -1,6 +1,7 @@
 """One person, one face per photo: a person confirmed on a face is not suggested for another face in the
-same photo (a twins tag may repeat). Checks drop_clashing_suggestions (faces/_helpers.py) and the Face Review
-grid's candidates query (faces/suggestions.py).
+same photo (a twins tag may repeat), and a face saved under one name is offered to that person only.
+Checks drop_clashing_suggestions (faces/_helpers.py) and the Face Review grid's candidates query
+(faces/suggestions.py).
 Runs against the configured database on session-private TEMP tables that shadow `faces`, `tags` and
 `person_centroids` (the statements' unqualified names find the temp tables first), inside a transaction that
 is always rolled back, so nothing real is read or kept.
@@ -36,6 +37,7 @@ FACES = {
     "j": (13, "confirmed", BOB, "[0,1,0]"),         # Bob has no centroid: this face is his reference
     "k": (13, "unconfirmed", None, "[0,1,0.1]"),
     "l": (14, "unconfirmed", None, "[0,1,0.1]"),
+    "m": (15, "suggested", BOB, "[0.8,0.6,0]"),     # saved as Bob, though nearer Alice: in Bob's grid only
 }
 F = {n: uuid.uuid4() for n in FACES}
 NAME = {str(v): k for k, v in F.items()}
@@ -60,7 +62,7 @@ async def main() -> None:
 
             assert await offered(ALICE) == {"e", "f"}, "no face from a photo where Alice is confirmed, copy or suggestion"
             assert await offered(TWINS) == {"h", "i"}, "a twins tag may repeat in a photo"
-            assert await offered(BOB) == {"d", "l"}, "same without a centroid (the confirmed faces are the reference)"
+            assert await offered(BOB) == {"d", "l", "m"}, "same without a centroid (the confirmed faces are the reference)"
 
             async def state() -> dict:
                 rows = (await db.execute(text("SELECT id, status, person_tag_id FROM pg_temp.faces"))).all()

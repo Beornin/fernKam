@@ -8,14 +8,13 @@ from fastapi import APIRouter, Body, HTTPException, Query
 from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
 
-from fernkam.background import spawn
 from fernkam.sql_util import in_ids
 from fernkam import auto_write
 from fernkam.api.deps import DB
 from fernkam.api.schemas import FaceOut, FaceUpdate
 from fernkam.db.models.photos import Face, Photo, Tag
 
-from ._helpers import _already_confirmed_in_photo, _make_face_out, _relearn_person_bg, drop_clashing_suggestions, is_twins
+from ._helpers import _already_confirmed_in_photo, _make_face_out, drop_clashing_suggestions, is_twins, relearn_soon
 
 router = APIRouter()
 
@@ -109,10 +108,7 @@ async def batch_assign_faces(
         # because it would hammer the DB; the explicit "Batch Assign" sweep handles
         # those. The centroid refresh still runs either way, which is what a freshly
         # labelled cluster needs so its faces immediately improve ranked suggestions.
-        spawn(
-            _relearn_person_bg(person_tag_id, list(uuids), propagate=len(uuids) <= 5),
-            name="fernkam-relearn-person",
-        )
+        relearn_soon(person_tag_id, list(uuids), propagate=len(uuids) <= 5)
 
     photo_ids = [r[0] for r in (await db.execute(
         select(Face.photo_id).where(Face.id.in_(uuids)).distinct()
@@ -201,11 +197,7 @@ async def update_face(face_id: UUID, payload: FaceUpdate, db: DB) -> FaceOut:
     auto_write.queue([row.photo_id])
 
     if updates.get("status") == "confirmed" and row.person_tag_id:
-
-        spawn(
-            _relearn_person_bg(row.person_tag_id, [face_id]),
-            name="fernkam-relearn-person",
-        )
+        relearn_soon(row.person_tag_id, [face_id])
 
     return _make_face_out(row)
 

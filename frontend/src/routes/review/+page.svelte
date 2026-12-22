@@ -10,6 +10,8 @@
 	import PersonPicker from '$lib/components/PersonPicker.svelte';
 	import FaceCloseup from '$lib/components/FaceCloseup.svelte';
 	import { scoreBadgeClass } from '$lib/faceConfidence';
+	import { dragSelect } from '$lib/dragSelect';
+	import { refreshWaiting } from '$lib/waiting';
 	import { thumbSizeStore } from '$lib/stores';
 
 	// ---------------------------------------------------------------------
@@ -152,6 +154,7 @@
 		if (selectedPersonId === id) return;
 		selectedPersonId = id;
 		excludedFaceIds = new Set();
+		picked = new Set();
 		focusedIndex = 0;
 		personTab = 'candidates';
 		confirmedFaces = [];
@@ -207,16 +210,63 @@
 	let excludedFaceIds = $state<Set<string>>(new Set());
 	let focusedIndex = $state(0);
 	let candidateActionBusy = $state(false);
+	let skipped = new Set<string>();   // set aside with Skip: a refresh after a save must not bring them back
+	let rescoring = 0;                 // the latest grid request: an older answer is dropped
+
+	// Faces picked by click or drag (lib/dragSelect.ts): the bulk buttons and the keys act on them.
+	let picked = $state<Set<string>>(new Set());
+	const picking = { get: () => picked, set: (next: Set<string>) => { picked = next; } };
+	let pickedFaces = $derived(candidates.filter(c => picked.has(c.face_id)));
+	let pickedIds = $derived(pickedFaces.map(c => c.face_id));
 
 	let eligibleCandidates = $derived(
 		candidates.filter(c => c.score >= confidenceThreshold && !excludedFaceIds.has(c.face_id))
 	);
 
+	// The server lists the faces suggested for this person first (the number beside their name), then the
+	// other look-alikes. The grid holds 500 at most, so that number can be larger than what is shown.
+	let suggestedShown = $derived(candidates.filter(c => c.status === 'suggested').length);
+	let suggestedTotal = $derived(sidebarPeople.find(p => p.person_id === selectedPersonId)?.count ?? 0);
+
+	// After a save: the number beside the name, the menu's count and the % on each tile follow
+	async function afterSave() {
+		refreshWaiting(true);
+		rescore();   // not awaited: the next click needn't wait while it learns
+		await loadSidebar();
+	}
+
+	// Each % is against the faces you have confirmed, so ask again (the server answers once it has
+	// learned from the save). Nothing you are looking at moves: newcomers join the end of their block.
+	async function rescore() {
+		const person = selectedPersonId;
+		if (typeof person !== 'number') return;
+		const ask = ++rescoring;
+		const emptied = !candidates.length;
+		if (emptied) loadingCandidates = true;
+		try {
+			const fresh = (await api.faces.candidates({ person_tag_id: person, limit: 500, min_score: 0.35 }))
+				.filter(c => !skipped.has(c.face_id));
+			if (ask !== rescoring || selectedPersonId !== person) return;
+			const now = new Map(fresh.map(c => [c.face_id, c]));
+			const kept = candidates.flatMap(c => now.get(c.face_id) ?? []);
+			const shown = new Set(kept.map(c => c.face_id));
+			const all = [...kept, ...fresh.filter(c => !shown.has(c.face_id))];
+			candidates = [...all.filter(c => c.status === 'suggested'), ...all.filter(c => c.status !== 'suggested')];
+		} catch (e) {
+			notify(`Could not refresh the matches: ${e}`);
+		} finally {
+			if (emptied && ask === rescoring) loadingCandidates = false;
+		}
+	}
+
 	async function loadCandidates() {
 		if (typeof selectedPersonId !== 'number') return;
+		rescoring++;
+		skipped = new Set();
 		loadingCandidates = true;
 		try {
 			candidates = await api.faces.candidates({ person_tag_id: selectedPersonId, limit: 500, min_score: 0.35 });
+			picked = new Set();
 			focusedIndex = 0;
 		} catch (e) {
 			// Previously swallowed: the spinner stopped and nothing said why.
@@ -257,7 +307,8 @@
 	function selectPersonTab(tab: 'candidates' | 'confirmed') {
 		if (personTab === tab) return;
 		personTab = tab;
-		if (tab === 'confirmed' && confirmedFaces.length === 0) loadConfirmedFaces(0);
+		picked = new Set();
+		if (tab === 'confirmed') loadConfirmedFaces(0);   // every time: you may just have accepted more
 	}
 
 	function onCloseupMutate(faceId: string, action: 'reassigned' | 'deleted' | 'unconfirmed') {
@@ -278,45 +329,73 @@
 		const twins = /\btwins\b/i.test(selectedName);
 		candidates = candidates.filter(c => c.face_id !== faceId && (twins || c.photo_id !== photoId));
 		unassignedCount = Math.max(0, unassignedCount - 1);
+		await afterSave();
 	}
 
-	function skipFace(faceId: string) {
-		// Client-side dismiss only — live embedding search, so the face may
-		// resurface next visit. Use Ignore for a permanent removal.
-		candidates = candidates.filter(c => c.face_id !== faceId);
+	function dropFaces(ids: string[]) {
+		const gone = new Set(ids);
+		candidates = candidates.filter(c => !gone.has(c.face_id));
 	}
 
-	async function ignoreFace(faceId: string) {
-		await api.faces.update(faceId, { status: 'ignored', person_tag_id: null });
-		candidates = candidates.filter(c => c.face_id !== faceId);
-		unassignedCount = Math.max(0, unassignedCount - 1);
+	// Skip is for this visit only: a live search, so a face may be offered again next time
+	// (Ignore is the permanent one).
+	function skipFaces(ids: string[]) {
+		ids.forEach(id => skipped.add(id));
+		dropFaces(ids);
 	}
 
-	async function deleteFaceCandidate(faceId: string) {
-		await api.faces.delete(faceId);
-		candidates = candidates.filter(c => c.face_id !== faceId);
-		unassignedCount = Math.max(0, unassignedCount - 1);
+	// Saved: out of the grid and out of the "to review" count
+	function reviewed(ids: string[]) {
+		dropFaces(ids);
+		unassignedCount = Math.max(0, unassignedCount - ids.length);
 	}
 
-	async function confirmAllEligible() {
-		if (!eligibleCandidates.length || candidateActionBusy || typeof selectedPersonId !== 'number') return;
+	async function ignoreFaces(ids: string[]) {
+		const res = await api.faces.batchAssign({ face_ids: ids, person_tag_id: null, status: 'ignored' });
+		if (!res.ok) return notify(`Could not ignore: ${res.status} ${res.statusText}`);
+		reviewed(ids);
+		await afterSave();
+	}
+
+	async function deleteFaces(ids: string[]) {
+		if (ids.length > 1 && !(await ask(`Permanently delete ${ids.length} face record(s)?`))) return;
+		try {
+			await api.faces.batchDelete(ids);
+			reviewed(ids);
+			await afterSave();
+		} catch (e) {
+			notify(`Could not delete: ${e}`);
+		}
+	}
+
+	// Confirm several as one person, one face per photo (a twins tag may repeat). They come best match
+	// first; a second face from the same photo is left as it is, not marked ignored.
+	async function assignFaces(faces: Candidate[], personId: number) {
+		if (!faces.length || candidateActionBusy) return;
+		const own = personId === selectedPersonId;
+		const twins = /\btwins\b/i.test(own ? selectedName : people.find(p => p.id === personId)?.name ?? '');
+		const photos = new Set<number>();
+		const ids = faces.filter(c => twins || (!photos.has(c.photo_id) && photos.add(c.photo_id))).map(c => c.face_id);
 		candidateActionBusy = true;
 		try {
-			const ids = eligibleCandidates.map(c => c.face_id);
-			await api.faces.batchAssign({ face_ids: ids, person_tag_id: selectedPersonId, status: 'confirmed' });
-			const idSet = new Set(ids);
-			candidates = candidates.filter(c => !idSet.has(c.face_id));
-			unassignedCount = Math.max(0, unassignedCount - ids.length);
-			await loadSidebar();
+			const res = await api.faces.batchAssign({ face_ids: ids, person_tag_id: personId, status: 'confirmed' });
+			if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+			reviewed(ids);
+			// confirmed for this grid's person: the other faces in those photos are no longer offered
+			if (own) candidates = candidates.filter(c => !photos.has(c.photo_id));
+			picked = new Set();
+			await afterSave();
 		} catch (e) {
 			// Previously swallowed: the spinner stopped and nothing said why.
-			notify(`Could not load confirm all eligible: ${e}`);
+			notify(`Could not confirm: ${e}`);
 		} finally {
 			candidateActionBusy = false;
 		}
 	}
 
-	function skipAllShown() { candidates = []; }
+	const confirmAllEligible = () => assignFaces(eligibleCandidates, selectedPersonId as number);
+
+	function skipAllShown() { skipFaces(candidates.map(c => c.face_id)); }
 
 	function toggleExcluded(faceId: string) {
 		const next = new Set(excludedFaceIds);
@@ -325,16 +404,28 @@
 	}
 
 	function candidateKeydown(e: KeyboardEvent) {
-		if (typeof selectedPersonId !== 'number' || !candidates.length) return;
+		if (typeof selectedPersonId !== 'number' || personTab !== 'candidates' || !candidates.length) return;
 		const target = e.target as HTMLElement | null;
 		if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
 		const k = e.key.toLowerCase();
+		if (e.ctrlKey || e.metaKey) {   // Ctrl+A selects all; it must not act as the plain A
+			if (k === 'a') { e.preventDefault(); picked = new Set(candidates.map(c => c.face_id)); }
+			return;
+		}
+		// the selected faces, or else the one in focus
+		const one = candidates[focusedIndex]?.face_id;
+		const ids = pickedIds.length ? pickedIds : one ? [one] : [];
 		if (e.key === 'ArrowRight') { e.preventDefault(); focusedIndex = Math.min(candidates.length - 1, focusedIndex + 1); }
 		else if (e.key === 'ArrowLeft') { e.preventDefault(); focusedIndex = Math.max(0, focusedIndex - 1); }
-		else if (k === 'enter' || k === 'a') { e.preventDefault(); const c = candidates[focusedIndex]; if (c) confirmFace(c.face_id); }
-		else if (k === 'r' || k === 'x') { e.preventDefault(); const c = candidates[focusedIndex]; if (c) skipFace(c.face_id); }
-		else if (k === 'i') { e.preventDefault(); const c = candidates[focusedIndex]; if (c) ignoreFace(c.face_id); }
-		else if (k === 'd') { e.preventDefault(); const c = candidates[focusedIndex]; if (c) deleteFaceCandidate(c.face_id); }
+		else if (k === 'enter' || k === 'a') {
+			e.preventDefault();
+			if (pickedFaces.length) assignFaces(pickedFaces, selectedPersonId);
+			else if (one) confirmFace(one);
+		}
+		else if ((k === 'r' || k === 'x') && ids.length) { e.preventDefault(); skipFaces(ids); }
+		else if (k === 'i' && ids.length) { e.preventDefault(); ignoreFaces(ids); }
+		else if (k === 'd' && ids.length) { e.preventDefault(); deleteFaces(ids); }
+		else if ((k === 'o' || k === 'n') && pickedFaces.length) { e.preventDefault(); pickerOpen = true; }
 	}
 
 	// ---------------------------------------------------------------------
@@ -349,12 +440,13 @@
 	let clusterActing = $state(false);
 	let clusterDone = $state(0);
 
-	// Exclusion is always live (click a thumbnail to drop it from the batch
-	// action) — no separate "select mode" to toggle first. Only the shown
+	// Exclusion is always live (click or drag over thumbnails to drop them from the
+	// batch action) — no separate "select mode" to toggle first. Only the shown
 	// (representative) subset can be individually excluded; clusters can run
 	// into the thousands of faces, so we never render them all.
 	const DISPLAY_LIMIT = 24;
 	let deselected = $state<Set<string>>(new Set());
+	const excluding = { get: () => deselected, set: (next: Set<string>) => { deselected = next; } };
 	let previewPhotoId = $state<number | null>(null);
 
 	let rebuilding = $state(false);
@@ -463,12 +555,6 @@
 		}
 	}
 
-	function toggleClusterFace(id: string) {
-		const next = new Set(deselected);
-		if (next.has(id)) next.delete(id); else next.add(id);
-		deselected = next;
-	}
-
 	function skipCluster() { advanceCluster(); }
 	function backCluster() { if (clusterIdx > 0) { clusterIdx--; deselected = new Set(); } }
 
@@ -546,6 +632,11 @@
 		const isTyping = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
 		if (pickerOpen) return; // PersonPicker handles its own Escape/Enter
 		if (isTyping) return;
+		if (e.ctrlKey || e.metaKey) {
+			// Ctrl+A is "select all" here too (take every face), never the plain A, which confirms the group
+			if (e.key.toLowerCase() === 'a') { e.preventDefault(); deselected = new Set(); }
+			return;
+		}
 		if (!currentCluster) return;
 		const k = e.key.toLowerCase();
 		if ((k === 'a' || e.key === 'Enter') && currentCluster.suggested_person) { e.preventDefault(); assignClusterTo(currentCluster.suggested_person.person_id); }
@@ -570,6 +661,9 @@
 			if (e.key === 'Escape') previewPhotoId = null;
 			return;
 		}
+		// The person picker or a confirm pop-up has the keys: Enter there must not confirm faces too
+		if (e.defaultPrevented || pickerOpen || document.querySelector('[role="alertdialog"]')) return;
+		if (e.key === 'Escape') picked = new Set();
 		if (selectedPersonId === 'unknown') clusterKeydown(e);
 		else if (typeof selectedPersonId === 'number') candidateKeydown(e);
 	}
@@ -606,10 +700,11 @@
 <svelte:window onkeydown={handleKeydown} />
 
 <!-- unified person picker (search existing or create new — cluster "Unknown" flow) -->
-<PersonPicker bind:open={pickerOpen} onPick={assignClusterTo} title="Search or create person…" />
+<PersonPicker bind:open={pickerOpen} title="Search or create person…"
+	onPick={(id) => selectedPersonId === 'unknown' ? assignClusterTo(id) : assignFaces(pickedFaces, id)} />
 
 {#if previewPhotoId !== null}
-	<PhotoLightbox photoId={previewPhotoId} onClose={() => previewPhotoId = null} />
+	<PhotoLightbox photoId={previewPhotoId} onClose={() => { previewPhotoId = null; afterSave(); }} />
 {/if}
 
 <div class="flex flex-col h-full bg-zinc-950">
@@ -779,17 +874,17 @@
 							{/if}
 
 							<!-- Representative faces (bounded — clusters can run into the thousands) -->
-							<div class="grid gap-2 mb-1" style="grid-template-columns: repeat(auto-fill, minmax({$thumbSizeStore}px, 1fr))">
+							<div class="grid gap-2 mb-1 select-none" style="grid-template-columns: repeat(auto-fill, minmax({$thumbSizeStore}px, 1fr))"
+								use:dragSelect={excluding}>
 								{#each displayedFaces as f (f.id)}
 									{@const isOut = deselected.has(f.id)}
-									<div class="relative group">
+									<div class="relative group" data-tile={f.id}>
 										<button
-											onclick={() => toggleClusterFace(f.id)}
 											ondblclick={() => previewPhotoId = f.photo_id}
 											class="relative aspect-square w-full rounded-lg overflow-hidden border transition-all {isOut ? 'border-zinc-800 opacity-30' : 'border-zinc-700 hover:border-violet-500'}"
-											title="{isOut ? 'Excluded — click to include' : 'Click to exclude from batch action'} · double-click to open the photo"
+											title="{isOut ? 'Excluded — click or drag to include' : 'Click or drag to exclude from batch action'} · double-click to open the photo"
 										>
-											<img src="/media/face/{f.id}?size=150" alt="Cluster face" class="w-full h-full object-cover" loading="lazy" />
+											<img src="/media/face/{f.id}?size=150" alt="Cluster face" class="w-full h-full object-cover" loading="lazy" draggable="false" />
 											{#if f.score !== undefined}
 												<span class="absolute top-1 left-1 text-[9px] font-semibold px-1 rounded {scoreBadgeClass(f.score)}">{Math.round(f.score * 100)}%</span>
 											{/if}
@@ -797,7 +892,7 @@
 												{#if !isOut}<Check size={10} />{/if}
 											</div>
 										</button>
-										<button
+										<button data-act
 											onclick={() => previewPhotoId = f.photo_id}
 											class="absolute top-1 right-1 p-1 rounded bg-black/60 text-zinc-300 opacity-0 group-hover:opacity-100 hover:text-white transition-opacity"
 											title="View full photo"
@@ -902,11 +997,12 @@
 								<span class="text-xs text-zinc-300 w-10 font-mono">{Math.round(confidenceThreshold * 100)}%</span>
 							</div>
 							<div class="ml-auto flex items-center gap-2">
-								<button onclick={confirmAllEligible} disabled={!eligibleCandidates.length || candidateActionBusy}
+								<!-- off while faces are selected, so "all" is not taken for "selected" -->
+								<button onclick={confirmAllEligible} disabled={!eligibleCandidates.length || candidateActionBusy || pickedFaces.length > 0}
 									class="text-xs px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1 disabled:opacity-50">
 									<Check size={12} /> Confirm all {eligibleCandidates.length}
 								</button>
-								<button onclick={skipAllShown} disabled={!candidates.length}
+								<button onclick={skipAllShown} disabled={!candidates.length || pickedFaces.length > 0}
 									class="text-xs px-3 py-1.5 rounded bg-zinc-700 hover:bg-zinc-600 text-zinc-300 flex items-center gap-1 disabled:opacity-50">
 									<X size={12} /> Skip all
 								</button>
@@ -915,7 +1011,7 @@
 					</div>
 
 					{#if personTab === 'candidates'}
-						<p class="text-[11px] text-zinc-500 mb-3">← → move focus · Enter/A confirm · R/X skip · I ignore · D delete</p>
+						<p class="text-[11px] text-zinc-500 mt-1 mb-3">Click or drag to select · Shift-click for a run · Ctrl+A all · Esc clear · ← → move · Enter/A confirm · R/X skip · I ignore · D delete</p>
 
 						{#if loadingCandidates}
 							<div class="flex items-center justify-center h-48 text-zinc-500">
@@ -927,26 +1023,43 @@
 								<p class="text-sm">No candidate faces for this person</p>
 							</div>
 						{:else}
-							<div class="grid gap-3" style="grid-template-columns: repeat(auto-fill, minmax({$thumbSizeStore}px, 1fr))">
+							<div class="grid gap-3 select-none" style="grid-template-columns: repeat(auto-fill, minmax({$thumbSizeStore}px, 1fr))"
+								use:dragSelect={picking}>
 								{#each candidates as c, i (c.face_id)}
 									{@const eligible = c.score >= confidenceThreshold && !excludedFaceIds.has(c.face_id)}
+									{@const chosen = picked.has(c.face_id)}
+									{#if i === 0 && suggestedShown}
+										<p class="col-span-full text-xs font-semibold text-zinc-300">
+											Suggested · {suggestedShown}{suggestedTotal > suggestedShown ? ` of ${suggestedTotal}` : ''}
+										</p>
+									{/if}
+									{#if i === suggestedShown}
+										<p class="col-span-full text-xs font-semibold text-zinc-400 {i ? 'mt-3' : ''}">
+											Other look-alikes, not suggested · {candidates.length - suggestedShown}
+										</p>
+									{/if}
 									<div
-										class="relative group rounded-lg overflow-hidden border transition-all {i === focusedIndex ? 'border-emerald-400 ring-2 ring-emerald-400/40' : eligible ? 'border-emerald-700/40' : 'border-zinc-800'}"
+										data-tile={c.face_id}
+										class="relative group rounded-lg overflow-hidden border transition-all {chosen ? 'border-sky-400 ring-4 ring-sky-400' : i === focusedIndex ? 'border-emerald-400 ring-2 ring-emerald-400/40' : eligible ? 'border-emerald-700/40' : 'border-zinc-800'}"
 										onmouseenter={() => focusedIndex = i}
 										role="group"
 									>
-										<button ondblclick={() => previewPhotoId = c.photo_id} title="Double-click to open the photo" class="block w-full aspect-square bg-zinc-800">
-											<img src="/media/face/{c.face_id}?size=200" alt="Face candidate" class="w-full h-full object-cover" loading="lazy" />
+										<button ondblclick={() => previewPhotoId = c.photo_id} aria-pressed={chosen}
+											title="Click or drag to select · double-click to open the photo" class="block w-full aspect-square bg-zinc-800">
+											<img src="/media/face/{c.face_id}?size=200" alt="Face candidate" class="w-full h-full object-cover" loading="lazy" draggable="false" />
 										</button>
 										<div class="absolute top-1 left-1 text-[10px] font-semibold px-1.5 py-0.5 rounded {scoreBadgeClass(c.score)}">
 											{Math.round(c.score * 100)}%
 										</div>
+										{#if chosen}
+											<div class="absolute top-1 right-1 w-5 h-5 rounded-full bg-sky-500 text-white flex items-center justify-center pointer-events-none"><Check size={12} /></div>
+										{/if}
 										<div class="absolute inset-x-0 bottom-0 flex bg-gradient-to-t from-black/80 to-transparent pt-4 transition-opacity {i === focusedIndex ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}">
-											<button onclick={() => confirmFace(c.face_id)}
+											<button data-act onclick={() => confirmFace(c.face_id)}
 												class="flex-1 py-1.5 flex items-center justify-center text-emerald-400 hover:bg-emerald-500/20" title="Confirm">
 												<Check size={14} />
 											</button>
-											<button onclick={() => skipFace(c.face_id)}
+											<button data-act onclick={() => skipFaces([c.face_id])}
 												class="flex-1 py-1.5 flex items-center justify-center text-zinc-300 hover:bg-zinc-700/50" title="Skip">
 												<X size={14} />
 											</button>
@@ -954,6 +1067,21 @@
 									</div>
 								{/each}
 							</div>
+							<!-- at the bottom, so showing it never moves the tiles in the middle of a drag -->
+							{#if pickedFaces.length}
+								{@const btn = 'text-xs px-3 py-1.5 rounded flex items-center gap-1 disabled:opacity-50'}
+								<div class="sticky bottom-3 z-20 mt-3 mx-auto w-fit flex flex-wrap items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 shadow-2xl">
+									<span class="text-xs font-semibold text-sky-300">{pickedFaces.length} selected</span>
+									<button onclick={() => assignFaces(pickedFaces, selectedPersonId as number)} disabled={candidateActionBusy}
+										class="{btn} bg-emerald-600 hover:bg-emerald-500 text-white"><Check size={12} /> Confirm as {selectedName}</button>
+									<button onclick={() => pickerOpen = true} disabled={candidateActionBusy}
+										class="{btn} bg-zinc-700 hover:bg-zinc-600 text-zinc-200"><Search size={12} /> Someone else…</button>
+									<button onclick={() => skipFaces(pickedIds)} class="{btn} bg-zinc-700 hover:bg-zinc-600 text-zinc-200">Skip</button>
+									<button onclick={() => ignoreFaces(pickedIds)} class="{btn} bg-zinc-700 hover:bg-amber-700 text-zinc-200"><EyeOff size={12} /> Ignore</button>
+									<button onclick={() => deleteFaces(pickedIds)} class="{btn} bg-zinc-700 hover:bg-red-700 text-zinc-200"><X size={12} /> Delete</button>
+									<button onclick={() => picked = new Set()} class="{btn} text-zinc-400 hover:text-zinc-200">Clear</button>
+								</div>
+							{/if}
 						{/if}
 					{:else}
 						<p class="text-[11px] text-zinc-500 mb-3">Click a face to review it close-up — reassign, mark unknown, or delete the tag. Double-click the close-up to open the photo.</p>

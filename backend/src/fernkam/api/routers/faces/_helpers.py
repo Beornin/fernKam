@@ -5,6 +5,7 @@ by the sub-modules (suggestions, clusters, crud).
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections import defaultdict
@@ -14,6 +15,7 @@ from typing import Optional
 from sqlalchemy import exists, select, update
 from sqlalchemy.orm import aliased
 
+from fernkam.background import spawn
 from fernkam.sql_util import in_ids
 from fernkam.api.schemas import FaceOut
 from fernkam.db.models.photos import Face, Tag
@@ -28,6 +30,10 @@ SCORE_UPDATE_SQL = (
     "FROM unnest(CAST(:ids AS uuid[]), CAST(:ss AS numeric(5,4)[])) AS u(id, s) "
     "WHERE f.id = u.id AND f.best_match_score IS DISTINCT FROM u.s"
 )
+
+# The matching passes list their faces, then write up to minutes later. Every such write carries this,
+# so a face you accepted or ignored in between stays as you set it.
+STILL_UNREVIEWED = Face.status.in_(("unconfirmed", "suggested"))
 
 
 # ─────────────────────────── tiny helpers ─────────────────────────────────────
@@ -194,6 +200,7 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
     3. Auto-confirm if: best_score >= adaptive_thresh AND votes >= min_votes AND
        (best_score - 2nd_place_score) >= margin.
     4. Promote to 'suggested' if best_score >= suggest_thresh (review queue).
+    5. A face that passes neither loses the name a scan or an earlier sweep saved on it.
 
     since_dt: if provided, only process faces created after this timestamp
               (incremental sweep — skip already-scored faces from prior runs).
@@ -352,6 +359,7 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
     pending: dict = {}
     suggest_updates: list = []
     score_updates: list = []
+    stale: list = []   # faces whose saved name passes neither rule
 
     for face_id, person_scores in face_votes.items():
         unc_ptid = face_unc_ptid.get(face_id)
@@ -390,16 +398,18 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
             pending[face_id] = target
         elif p1_score >= suggest_thresh and target is not None:
             suggest_updates.append({"id": face_id, "ptid": target})
+        elif unc_ptid is not None:
+            stale.append(face_id)
 
     logger.info(
-        "[AUTO-CONFIRM] %d auto-ignore, %d auto-confirm, %d suggest, %d scored",
-        len(auto_ignore), len(pending), len(suggest_updates), len(score_updates),
+        "[AUTO-CONFIRM] %d auto-ignore, %d auto-confirm, %d suggest, %d names removed, %d scored",
+        len(auto_ignore), len(pending), len(suggest_updates), len(stale), len(score_updates),
     )
 
     # ── 5. Persist: ignored ──
     if auto_ignore:
         await db.execute(
-            update(Face).where(in_ids(Face.id, auto_ignore))
+            update(Face).where(in_ids(Face.id, auto_ignore), STILL_UNREVIEWED)
             .values(status="ignored", person_tag_id=None)
         )
 
@@ -455,14 +465,14 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
 
         if reset_ids:
             await db.execute(
-                update(Face).where(in_ids(Face.id, reset_ids))
+                update(Face).where(in_ids(Face.id, reset_ids), STILL_UNREVIEWED)
                 .values(status="unconfirmed", person_tag_id=None)
             )
 
         for ptid in set(clean.values()):
             ids = [fid for fid, p in clean.items() if p == ptid]
             await db.execute(
-                update(Face).where(in_ids(Face.id, ids))
+                update(Face).where(in_ids(Face.id, ids), STILL_UNREVIEWED)
                 .values(person_tag_id=ptid, status="confirmed", confirmed_by="auto")
             )
 
@@ -474,9 +484,16 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
         for ptid in {u["ptid"] for u in to_suggest}:
             ids = [u["id"] for u in to_suggest if u["ptid"] == ptid]
             await db.execute(
-                update(Face).where(in_ids(Face.id, ids))
+                update(Face).where(in_ids(Face.id, ids), STILL_UNREVIEWED)
                 .values(person_tag_id=ptid, status="suggested")
             )
+
+    cleared = 0
+    if stale:
+        cleared = (await db.execute(
+            update(Face).where(in_ids(Face.id, stale), Face.status == "suggested")
+            .values(status="unconfirmed", person_tag_id=None)
+        )).rowcount
 
     # Nobody is suggested for a face when they are confirmed on another in that photo: these, and older
     # ones (from a scan or an earlier sweep), go back to unconfirmed.
@@ -489,6 +506,7 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
         "confirmed": len(clean),
         "ignored": len(auto_ignore),
         "suggested": len(to_suggest),
+        "cleared": cleared,
         "scored": len(score_updates),
         "confirmed_person_ids": sorted(set(clean.values())),
     }
@@ -614,7 +632,7 @@ def _kmeans_np(X, k: int, n_iter: int = 25):
         idxs.append(int(rng.choice(n, p=probs)))
     centers = X[idxs].copy()
 
-    assignments = np.zeros(n, dtype=int)
+    assignments = np.full(n, -1)   # not zeros: with k=1 that looks settled before any averaging
     for _ in range(n_iter):
         dists = np.sum((X[:, None, :] - centers[None, :, :]) ** 2, axis=2)
         new_asgn = np.argmin(dists, axis=1)
@@ -695,7 +713,7 @@ async def _auto_confirm_similar(db, person_tag_id: int, seed_face_ids: list) -> 
 
     if auto_ids:
         await db.execute(
-            update(Face).where(in_ids(Face.id, auto_ids))
+            update(Face).where(in_ids(Face.id, auto_ids), STILL_UNREVIEWED)
             .values(person_tag_id=person_tag_id, status="confirmed", confirmed_by="auto")
         )
         await db.commit()
@@ -729,6 +747,32 @@ async def _relearn_person_bg(
             await _rebuild_person_centroids(bg_db, person_ids={person_tag_id})
     except Exception as exc:  # noqa: BLE001
         logger.warning("relearn person %s failed: %s", person_tag_id, exc)
+
+
+_relearn_seeds: dict[int, set] = {}            # person → faces confirmed since their last run began
+_relearn_tasks: dict[int, asyncio.Task] = {}
+
+
+def relearn_soon(person_tag_id: int, face_ids: list, *, propagate: bool = True) -> None:
+    """Learn from a confirm in the background. One run per person at a time: confirms that arrive
+    while it runs share the next one, instead of each starting its own over the same faces (5 s for
+    16,000 of them)."""
+    _relearn_seeds.setdefault(person_tag_id, set()).update(face_ids if propagate else ())
+    task = _relearn_tasks.get(person_tag_id)
+    if task is None or task.done():
+        _relearn_tasks[person_tag_id] = spawn(_relearn_queued(person_tag_id), name="fernkam-relearn-person")
+
+
+async def _relearn_queued(person_tag_id: int) -> None:
+    while person_tag_id in _relearn_seeds:
+        seeds = _relearn_seeds.pop(person_tag_id)
+        await _relearn_person_bg(person_tag_id, list(seeds), propagate=bool(seeds))
+
+
+async def relearned(person_tag_id: int) -> None:
+    """Return once what has been confirmed for this person so far is learned."""
+    if task := _relearn_tasks.get(person_tag_id):
+        await asyncio.wait({task})
 
 
 # ─────────────────────────── cluster helper ───────────────────────────────────
