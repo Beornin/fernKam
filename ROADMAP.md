@@ -1657,6 +1657,13 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
   recreated empty, 12 again), 47 of 47 test files, svelte-check 0 errors, and in the browser at
   1400x900: previews and 1,000 results for a description, a file name led with the words search,
   `/smart-albums` 404s, no console errors.
+- **A new person can be named even when other names match** (2026-12-21). The naming box offered
+  "Create" only when nothing matched, so one name containing "ed" hid it for "Ed". It is now under
+  the list whenever no person has exactly that name (the server's own rule), exact names and names
+  starting with the typed text come first, and Enter no longer takes a mid-word match. One
+  component, so every naming spot has it. Checked in the browser with writes blocked: "Ed" shows
+  Create and Enter assigns nothing, a full existing name shows no Create, Enter still picks the
+  start of a name.
 - **Ready to share** (2026-12-09). Every version of every file and every commit message was
   scanned for personal details and secrets: a personal test video and old local database
   passwords were found in early commits and removed from the whole history, along with paths

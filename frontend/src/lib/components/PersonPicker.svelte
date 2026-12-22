@@ -19,11 +19,18 @@
 	let creating = $state(false);
 	let inputEl = $state<HTMLInputElement | undefined>(undefined);
 
+	let term = $derived(search.trim().toLowerCase());
+	// 0: that exact name. 1: a word in the name starts with it. 2: it is only somewhere inside.
+	const words = (s: string) => ' ' + s.replace(/[\s_()-]+/g, ' ');
+	function rank(p: PersonOut) {
+		const name = p.name.toLowerCase();
+		return name === term ? 0 : words(name).includes(words(term)) ? 1 : 2;
+	}
 	let filtered = $derived(
-		search.trim()
-			? people.filter((p) => p.name.toLowerCase().includes(search.toLowerCase()))
-			: people
+		term ? people.filter((p) => p.name.toLowerCase().includes(term)).sort((a, b) => rank(a) - rank(b)) : people
 	);
+	// A new person is offered unless one already has exactly this name (the server's own rule).
+	let canCreate = $derived(!!term && !people.some((p) => p.name.toLowerCase() === term));
 
 	$effect(() => {
 		if (open && !loaded) {
@@ -62,8 +69,12 @@
 
 	function onKeydown(e: KeyboardEvent) {
 		if (e.key === 'Escape') { e.preventDefault(); close(); }
-		else if (e.key === 'Enter' && filtered.length === 0 && search.trim()) { e.preventDefault(); createAndPick(); }
-		else if (e.key === 'Enter' && filtered.length > 0) { e.preventDefault(); pick(filtered[0].id); }
+		else if (e.key === 'Enter') {
+			e.preventDefault();
+			// Never a mid-word match: typing "Ed" must not hand the face to a "Fred".
+			if (!filtered.length) createAndPick();
+			else if (!term || rank(filtered[0]) < 2) pick(filtered[0].id);
+		}
 	}
 </script>
 
@@ -86,13 +97,7 @@
 		<div class="overflow-y-auto flex-1 p-1">
 			{#if !loaded}
 				<div class="flex justify-center py-6"><div class="w-4 h-4 border-2 border-zinc-700 border-t-amber-400 rounded-full animate-spin"></div></div>
-			{:else if search.trim() && filtered.length === 0}
-				<button onclick={createAndPick} disabled={creating}
-					class="w-full flex items-center gap-2 px-3 py-2 rounded hover:bg-zinc-800 text-left text-amber-400 disabled:opacity-50">
-					<Plus size={14} class="shrink-0" />
-					<span class="text-sm truncate">{creating ? 'Creating…' : `Create "${search.trim()}"`}</span>
-				</button>
-			{:else if filtered.length === 0}
+			{:else if filtered.length === 0 && !canCreate}
 				<p class="text-xs text-zinc-500 px-3 py-3">No people yet — type a name to create one</p>
 			{:else}
 				{#each filtered as person (person.id)}
@@ -104,6 +109,16 @@
 				{/each}
 			{/if}
 		</div>
+		<!-- Under the list, so it is in view however many names match -->
+		{#if loaded && canCreate}
+			<div class="p-1 border-t border-zinc-800">
+				<button onclick={createAndPick} disabled={creating}
+					class="w-full flex items-center gap-2 px-3 py-2 rounded hover:bg-zinc-800 text-left text-amber-400 disabled:opacity-50">
+					<Plus size={14} class="shrink-0" />
+					<span class="text-sm truncate">{creating ? 'Creating…' : `Create "${search.trim()}"`}</span>
+				</button>
+			</div>
+		{/if}
 	</div>
 </div>
 {/if}
