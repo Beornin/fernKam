@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Latin from '$lib/components/Latin.svelte';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
 	import { onMount } from 'svelte';
@@ -131,7 +132,7 @@
 					{:else}
 						<Folder size={12} class="shrink-0 text-zinc-600" />
 					{/if}
-					<span class="truncate">{node.name}</span>
+					<span class="truncate"><Latin name={node.name} /></span>
 					<span class="ml-auto text-zinc-700 shrink-0 text-[10px]">{node.photo_count}</span>
 				</button>
 			</div>

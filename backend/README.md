@@ -33,10 +33,10 @@ src/fernkam/
 │   ├── schemas.py       Pydantic response models
 │   └── routers/         photos, albums, tags, people, faces/, media, sync/ (scan, metadata,
 │                        maintenance, tasks), dedup, stacks, workflows, semantic, geocode,
-│                        saved_searches, outside_changes, tag_review, backup, logs, debug
+│                        outside_changes, tag_review, backup, logs, debug
 ├── services/
 │   ├── photo_query.py   The one photo filter/search/sort/keyset-cursor builder (grid, search,
-│   │                    smart albums, debug EXPLAIN)
+│   │                    debug EXPLAIN)
 │   └── stacks.py        RAW+derivative stack detection
 ├── importers/
 │   └── filesystem.py    Library scanner: walk → import new / refresh changed / remove gone
@@ -122,7 +122,7 @@ needs at least one image vector to be scored. GBIF range counts are fetched per 
 (3°×3° query box, `facet=month`) for the species and for its class, cached with a month-0
 row that marks a cell as fetched even at zero. The features are the species' smoothed share
 of its class's records there (this month and all year), its record count, and "never
-recorded here". The Discover kNN suggestions follow the
+recorded here". Picture search's kNN suggestions follow the
 same rule: approved neighbours only, never a rejected pair.
 
 **Image models and vectors.** CLIP's vectors stay in `photos.embedding_v`. Every other model's
@@ -143,7 +143,7 @@ stores the answer (and P(yes) when the server returns token probabilities) in `t
 It is shown and compared with the user's decisions, and nothing in `tag_learning` reads it.
 
 **Schema.** Alembic owns the core tables (`photos`, `tags`, `photo_tags`, `faces`, `cameras`,
-`lenses`, `photo_stacks`, `saved_searches`, `app_settings`). A few support tables and indexes are
+`lenses`, `photo_stacks`, `app_settings`). A few support tables and indexes are
 also created by the `db/*_setup.py` helpers at startup, for historical reasons. The pgvector
 extension must exist before migrations run, and creating it needs a superuser; `setup-db` and
 `docker-initdb` handle that. Migrations must work on an empty database: `setup-db` runs the

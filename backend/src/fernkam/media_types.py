@@ -84,14 +84,6 @@ def is_raw(name: Union[str, Path]) -> bool:
     return _ext(name) in RAW_EXTENSIONS
 
 
-def is_picture(name: Union[str, Path]) -> bool:
-    return _ext(name) in PICTURE_EXTENSIONS
-
-
-def is_image(name: Union[str, Path]) -> bool:
-    return _ext(name) in IMAGE_EXTENSIONS
-
-
 def is_video(name: Union[str, Path]) -> bool:
     return _ext(name) in VIDEO_EXTENSIONS
 
@@ -99,7 +91,3 @@ def is_video(name: Union[str, Path]) -> bool:
 def media_type_for(name: Union[str, Path]) -> str:
     """Return 'video' or 'image' (default) for the given filename."""
     return "video" if is_video(name) else "image"
-
-
-def mime_for(name: Union[str, Path]) -> str:
-    return MIME_MAP.get(_ext(name), "application/octet-stream")

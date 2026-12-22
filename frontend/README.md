@@ -29,8 +29,7 @@ src/
 │   ├── tag-review/         Tag Review: verify tags per tag, model suggestions, learning stats,
 │   │                       vision double-check, find by name, species range priors
 │   │                       (lib/components/TagModelsPanel, SpeciesLinkDialog)
-│   ├── discover/           semantic search, similar photos, tag suggestions (CLIP)
-│   ├── smart-albums/       saved searches (keyset-paginated)
+│   ├── discover/           picture search: by description, similar photos, tag suggestions
 │   ├── duplicates/  stacks/  date-inference/  workflows/
 │   ├── maintenance/        rescan, DB stats/VACUUM/REINDEX, XMP write-back/refresh, backfills
 │   ├── outside-changes/    edits other programs made to library files; restore replaced values

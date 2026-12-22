@@ -150,7 +150,8 @@ async def person_candidates(
     """Live k-NN candidate search for one person across the full unconfirmed+suggested
     pool — not limited to faces the nightly sweep already promoted to 'suggested'.
     Powers the person-centric Face Review grid (pick a person, see every plausible
-    match ranked by score, in one shot).
+    match ranked by score, in one shot). A face in a photo where that person is already
+    confirmed is left out (a twins tag may repeat): one person, one face per photo.
     """
     from sqlalchemy import text as _sql
 
@@ -158,12 +159,17 @@ async def person_candidates(
         "SELECT count(*) FROM person_centroids WHERE person_tag_id = :ptid AND embedding_v IS NOT NULL"
     ), {"ptid": person_tag_id})).scalar_one()
 
+    tag_name = (await db.execute(select(Tag.name).where(Tag.id == person_tag_id))).scalar_one_or_none()
+    skip = "" if is_twins(tag_name) else (   # e.g. the other copies of a face in a collage
+        "AND NOT EXISTS (SELECT 1 FROM faces cf WHERE cf.photo_id = faces.photo_id "
+        "AND cf.status = 'confirmed' AND cf.person_tag_id = :ptid)")
+
     params = {"ptid": person_tag_id, "min_score": min_score, "limit": limit}
     if centroid_count > 0:
-        q = _sql("""
+        q = _sql(f"""
             WITH cand AS (
                 SELECT id, photo_id, status, embedding_v FROM faces
-                WHERE status IN ('unconfirmed', 'suggested') AND embedding_v IS NOT NULL
+                WHERE status IN ('unconfirmed', 'suggested') AND embedding_v IS NOT NULL {skip}
             )
             SELECT c.id, c.photo_id, c.status,
                    MAX(1 - (c.embedding_v <=> pc.embedding_v)) AS score
@@ -178,10 +184,10 @@ async def person_candidates(
             LIMIT :limit
         """)
     else:
-        q = _sql("""
+        q = _sql(f"""
             WITH cand AS (
                 SELECT id, photo_id, status, embedding_v FROM faces
-                WHERE status IN ('unconfirmed', 'suggested') AND embedding_v IS NOT NULL
+                WHERE status IN ('unconfirmed', 'suggested') AND embedding_v IS NOT NULL {skip}
             ),
             ref AS (
                 SELECT embedding_v FROM faces
@@ -212,16 +218,6 @@ async def person_candidates(
         )).fetchall()
         photo_dates = {r[0]: (r[1].date() if r[1] else None) for r in pd_rows}
 
-    # Conflict: this person already confirmed elsewhere in the same photo (skip for TWINS).
-    tag_name = (await db.execute(select(Tag.name).where(Tag.id == person_tag_id))).scalar_one_or_none()
-    confirmed_photos: set = set()
-    if photo_ids and not is_twins(tag_name):
-        conf_rows = (await db.execute(_sql(
-            "SELECT photo_id FROM faces WHERE photo_id = ANY(CAST(:pids AS int[])) "
-            "AND status = 'confirmed' AND person_tag_id = :ptid"
-        ), {"pids": photo_ids, "ptid": person_tag_id})).fetchall()
-        confirmed_photos = {r[0] for r in conf_rows}
-
     results: list[dict] = []
     for fid, photo_id, status, score in rows:
         if person_min_dates and person_tag_id in person_min_dates:
@@ -233,7 +229,6 @@ async def person_candidates(
             "photo_id": photo_id,
             "status": status,
             "score": round(float(score), 2),
-            "conflict": photo_id in confirmed_photos,
         })
     return results
 

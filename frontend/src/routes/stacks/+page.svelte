@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Latin from '$lib/components/Latin.svelte';
 	import { notify } from '$lib/dialog.svelte';
 	import { onMount } from 'svelte';
 	import { Layers, RefreshCw, ChevronRight, Star, Image, Tag, X, Loader, ScanSearch, CheckCircle } from '@lucide/svelte';
@@ -141,7 +142,7 @@
 						{:else}
 							<span class="w-3"></span>
 						{/if}
-						<span class="truncate flex-1">{node.name}</span>
+						<span class="truncate flex-1"><Latin name={node.name} /></span>
 						<span class="text-xs text-zinc-500">{node.photo_count}</span>
 					</button>
 					{#if isOpen}

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel
 from sqlalchemy import select
 
+from fernkam import indexing
 from fernkam.background import spawn
 from fernkam.api.deps import DB
 from fernkam.db.models.photos import Photo
@@ -77,12 +78,8 @@ async def start_library_scan(custom_path: Optional[str] = None, label: Optional[
     from fernkam.importers.filesystem import scan_library
     from fernkam.task_manager import task_manager
 
-    import os as _os
     print(f"[SCAN-LIBRARY] Starting scan of: {custom_path or 'library root'}", flush=True)
     task_id = await task_manager.create_task("scan_library", label or f"Scanning: {custom_path or 'library root'}")
-
-    _cpus = _os.cpu_count() or 4
-    FACE_DETECT_CONCURRENCY = int(_os.getenv("FERNKAM_FACE_CONCURRENCY", str(max(4, _cpus))))
 
     # Run scan as background asyncio task with its OWN db session
     # (request db session closes when handler returns)
@@ -101,10 +98,9 @@ async def start_library_scan(custom_path: Optional[str] = None, label: Optional[
 
                 # ── Pipeline setup ────────────────────────────────────────────
                 face_tasks: list[asyncio.Task] = []
-                face_sem = asyncio.Semaphore(FACE_DETECT_CONCURRENCY)
 
                 async def detect_one(photo_id: int) -> int:
-                    async with face_sem:
+                    async with indexing.gate:   # Maintenance › Indexing threads
                         async with async_session_factory() as det_db:
                             try:
                                 faces, _ = await _detect_and_suggest(photo_id, det_db)
@@ -350,7 +346,6 @@ async def scan_faces(db: DB, request: ScanFacesRequest) -> dict:
 
     Cancellable via /tasks/{task_id}/cancel. Runs in background.
     """
-    import asyncio
     from fernkam.api.routers.photos import outside_prep
     from fernkam.task_manager import task_manager
 
@@ -374,14 +369,10 @@ async def scan_faces(db: DB, request: ScanFacesRequest) -> dict:
         return {"task_id": None, "queued": 0, "message": "No photos to scan for faces (prep folders are skipped)"
                 if request.redo else "No unscanned photos"}
 
-    import os as _os
     task_id = await task_manager.create_task(
         "scan_faces",
         f"Scanning faces for {len(photo_ids)} photos…"
     )
-    _cpus = _os.cpu_count() or 4
-    FACE_DETECT_CONCURRENCY = int(_os.getenv("FERNKAM_FACE_CONCURRENCY", str(max(4, _cpus))))
-    PROGRESS_EVERY = 50
 
     async def run_face_scan():
         from fernkam.db.session import async_session_factory
@@ -393,30 +384,31 @@ async def scan_faces(db: DB, request: ScanFacesRequest) -> dict:
             try:
                 t_start = _time.time()
                 face_count = 0
-                face_sem = asyncio.Semaphore(FACE_DETECT_CONCURRENCY)
 
-                async def detect_one(pid: int) -> int:
-                    async with face_sem:
-                        async with async_session_factory() as det_db:
-                            try:
-                                faces, _ = await _detect_and_suggest(pid, det_db)
-                                return len(faces)
-                            except Exception as fe:
-                                print(f"[SCAN-FACES] Photo {pid} error: {fe}", flush=True)
-                                return 0
+                async def detect_one(pid: int) -> None:
+                    nonlocal face_count
+                    async with async_session_factory() as det_db:
+                        try:
+                            faces, _ = await _detect_and_suggest(pid, det_db)
+                            face_count += len(faces)
+                        except Exception as fe:
+                            print(f"[SCAN-FACES] Photo {pid} error: {fe}", flush=True)
 
-                for batch_start in range(0, len(photo_ids), PROGRESS_EVERY):
+                async def tick(done: int) -> bool:
                     task = await task_manager.get_task(task_id)
                     if task and task.status == "cancelled":
-                        print("[SCAN-FACES] Cancelled", flush=True)
-                        return
-                    batch = photo_ids[batch_start: batch_start + PROGRESS_EVERY]
-                    res = await asyncio.gather(*[detect_one(pid) for pid in batch])
-                    face_count += sum(res)
+                        return True
+                    elapsed = max(_time.time() - t_start, 0.001)
                     await task_manager.update_task(
                         task_id,
-                        message=f"Scanning faces… {batch_start + len(batch)}/{len(photo_ids)} ({face_count} found)",
-                    )
+                        message=f"Scanning faces… {done}/{len(photo_ids)} ({face_count} found, {done / elapsed:.1f}/s)")
+                    return False
+
+                await indexing.run_all(photo_ids, detect_one, tick)
+                task = await task_manager.get_task(task_id)
+                if task and task.status == "cancelled":
+                    print("[SCAN-FACES] Cancelled", flush=True)
+                    return
 
                 confirmed_n = 0
                 try:

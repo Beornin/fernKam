@@ -11,13 +11,23 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import select, update
+from sqlalchemy import exists, select, update
+from sqlalchemy.orm import aliased
 
 from fernkam.sql_util import in_ids
 from fernkam.api.schemas import FaceOut
 from fernkam.db.models.photos import Face, Tag
 
 logger = logging.getLogger(__name__)
+
+# One chunk of best_match_score writes, touching only rows whose score changed. The numeric(5,4) cast
+# matters: a float like 0.1235 is 0.12349999... in binary, and compared at that length every row
+# would look changed (tests/test_face_score_update.py).
+SCORE_UPDATE_SQL = (
+    "UPDATE faces f SET best_match_score = u.s "
+    "FROM unnest(CAST(:ids AS uuid[]), CAST(:ss AS numeric(5,4)[])) AS u(id, s) "
+    "WHERE f.id = u.id AND f.best_match_score IS DISTINCT FROM u.s"
+)
 
 
 # ─────────────────────────── tiny helpers ─────────────────────────────────────
@@ -48,6 +58,28 @@ async def _already_confirmed_in_photo(
     if exclude_face_id is not None:
         q = q.where(Face.id != exclude_face_id)
     return (await db.execute(q)).first() is not None
+
+
+async def drop_clashing_suggestions(db, photo_ids=None) -> set:
+    """One person, one face per photo (a twins tag may repeat): a person confirmed on a face is
+    not suggested for another face in the same photo. Resets those suggestions, in the given
+    photos or everywhere, and returns the faces reset. The caller commits."""
+    other = aliased(Face)
+    q = (
+        update(Face)
+        .where(
+            Face.status == "suggested",
+            exists().where(other.photo_id == Face.photo_id, other.status == "confirmed",
+                           other.person_tag_id == Face.person_tag_id),
+            ~exists().where(Tag.id == Face.person_tag_id, TWINS_SQL),
+        )
+        .values(status="unconfirmed", person_tag_id=None)
+        .returning(Face.id)
+        .execution_options(synchronize_session=False)
+    )
+    if photo_ids is not None:
+        q = q.where(in_ids(Face.photo_id, photo_ids))
+    return {r[0] for r in await db.execute(q)}
 
 
 # Single 0-1 "sensitivity" knob the UI exposes, replacing what used to be two
@@ -372,14 +404,15 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
         )
 
     # ── 6. Persist: bulk score update ──
-    # Chunked, parameterized executemany instead of a single UPDATE ... FROM
-    # (VALUES ...) built by string concatenation — over a full sweep (tens of
-    # thousands of faces) that string could reach multiple MB of SQL text.
+    # One UPDATE per chunk of 5,000 with two array parameters (no SQL built from strings), touching
+    # only rows whose score changed: every rewrite leaves a dead row and adds an entry to each
+    # index on faces. 5,000 unchanged scores cost 12 ms; one statement per face cost about 3 s.
     if score_updates:
-        stmt = _sql("UPDATE faces SET best_match_score = :s WHERE id = :id")
+        stmt = _sql(SCORE_UPDATE_SQL)
         CHUNK = 5000
         for i in range(0, len(score_updates), CHUNK):
-            await db.execute(stmt, score_updates[i:i + CHUNK])
+            part = score_updates[i:i + CHUNK]
+            await db.execute(stmt, {"ids": [u["id"] for u in part], "ss": [u["s"] for u in part]})
 
     # ── 7. Persist: auto-confirm (with duplicate guard, TWINS-aware) ──
     clean: dict = {}
@@ -444,6 +477,11 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
                 update(Face).where(in_ids(Face.id, ids))
                 .values(person_tag_id=ptid, status="suggested")
             )
+
+    # Nobody is suggested for a face when they are confirmed on another in that photo: these, and older
+    # ones (from a scan or an earlier sweep), go back to unconfirmed.
+    dropped = await drop_clashing_suggestions(db)
+    to_suggest = [u for u in to_suggest if u["id"] not in dropped]
 
     # ── 9. Build per-pass stats dict ──
     await db.commit()

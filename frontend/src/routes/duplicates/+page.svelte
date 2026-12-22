@@ -108,8 +108,7 @@
 	async function pollBgTask(id: string, onDone: (message: string) => void) {
 		for (;;) {
 			await new Promise(r => setTimeout(r, 1500));
-			const { tasks } = await api.sync.tasks();
-			const t = tasks.find(x => x.id === id);
+			const t = await api.sync.task(id);
 			if (!t || t.status === 'completed' || t.status === 'failed') {
 				onDone(t ? t.message : 'Done');
 				break;

@@ -1333,6 +1333,22 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
   on the destination folders: GBIF and Status tags, camera tags, research words, Darwin Core,
   stacks and Refs. It then writes what changed into those folders' files, as DB → Files would,
   and both runs show in Tasks.
+  **Adding a species here** (2026-12-18). Change… and Another species… end in a **+ New species…**
+  button when the species isn't a tag yet (it used to say "add it in Tags first"). You give a
+  common and a Latin name (a pasted "Common (Latin)" fills both), a Wildlife group and optionally a
+  sub-group; `POST /api/cull/species` makes the tag "Common (Latin)", the picked shots move to a row for it (approved, like Approve on a suggested row) and that row
+  shows its Portfolio folder as new. Filing makes the folder, and the after-filing pass links GBIF
+  and adds the Status tags, as for any species. A Latin name that is already a tag is used instead
+  of making a second one, and GBIF's spelling is checked at once: a typo or an unknown name shows
+  as a warning and the tag is still made. Refused: no common name, a Latin name that isn't
+  "Genus species", characters a folder can't hold, a parent that isn't a group.
+  `tests/test_add_species.py` runs these on a rolled-back transaction with GBIF stubbed (it caught
+  an empty common name being accepted). Not tried against the live library: pressing Add and
+  filing a real shoot. Choosing a species by hand (Change… or Another species…, existing or new)
+  now approves those shots as it, the same as Approve on a suggested row; before, a pick still
+  needed its own Approve click. Checked in the browser on the live shoots with the create call
+  faked and nothing filed: both routes gave an approved row that "File approved" counted.
+  Cull's species panel doesn't have it yet.
 - **Feels like it's live** (2026-12-12). The "library changed" signal, which makes open views
   reload, used to come only from scans. Now filing, every workflow and the duplicate clean-up send
   it too, so Photos, the album tree and File shoots follow without a refresh. File shoots also
@@ -1485,6 +1501,162 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
   (`D:\…\Portfolio`) gave "No photos in …": every folder filter now takes one (`rel_album` in
   `in_album`), so it finds Portfolio's 10,168; the library root typed in is refused rather than
   starting an unconfirmed whole-library job (Rebuild and Re-index folder).
+- **Audit pass 2: face score writes, task polling, dead code** (2026-12-18, 125,644 photos;
+  migration 0040; database statement counters since their reset on 2026-11-10):
+  - *Face scores.* The auto-confirm sweep wrote each face's `best_match_score` in its own UPDATE:
+    961,380 of them, 599 s of database time, 2.47 GB of WAL. The score was a key of a partial index
+    (`ix_faces_confirmed_by_score`), and a column in any index stops an UPDATE from being HOT, so
+    every write also added an entry to each of `faces`' indexes, the HNSW ones too. The sweep now
+    sends one `unnest` UPDATE per 5,000 faces and touches only the rows whose score changed (5,000
+    unchanged scores: 12.6 ms and nothing written; one UPDATE each is ~3 s). Migration 0040
+    replaces that index with `(confirmed_by) WHERE status = 'confirmed'`, the only part the audit
+    queue (`/recent-auto`) reads: a page of 100 takes 4.4 ms on a copy, 9.2 ms with the old index.
+    On a 10,000-row copy, without the score in the index 5,481 of the first pass's updates were
+    HOT (none with it), at 13 µs a row against 31. `tests/test_face_score_update.py` checks that
+    unchanged scores are not rewritten (without the `numeric(5,4)` cast, 199 of 200 equal scores
+    looked changed). Applied at the first start after the change.
+  - *Task polling.* About ten pages watched one background task by fetching `GET /api/sync/tasks`
+    (the 200 newest) and picking theirs out: 81,306 calls, 239 s of database time. They now ask
+    `GET /api/sync/tasks/{id}`, answered from the in-memory task cache first (404 for an unknown
+    id). The Tasks page still reads the list.
+  - *Deleted* (about 340 lines net). 12 backend functions nothing called (`list_countries`,
+    `set_cover`, `batch_detect_all_faces`, `find_similar_numpy`, `mime_for` and others), 5 client
+    methods, `BatchEditBar.svelte` (163 lines, never imported), 3 scripts nothing referenced
+    (`check_db.py` queried a `people` table that no longer exists), `lucide-svelte` (the
+    duplicate of `@lucide/svelte`) and `structlog`, `cryptography` and `python-multipart`, which
+    only `pyproject.toml` named (the lock lost them and `cffi` and `pycparser`: 143 lines).
+    `/api/summary` takes its Faces and Changed-outside counts from
+    the endpoints that own them instead of a second copy of their SQL: 26 ms warm, 96 ms cold, called
+    in-process (the 0.46 s in the rail table above was measured before this).
+  - *Smaller.* Cull's key A (last species) works right after a restart, because it reads the saved
+    recents; Discover follows Ctrl+K's `?q=` when you are already on it and has its size slider
+    back; the palette's look-alike search stops when the palette closes. The filmstrip's To do dot
+    read a plain Map, so it did not appear when a photo's info loaded or after Mark To do: it
+    follows a reactive set now (checked in the built app: opening a To-do photo lights its dot).
+    Tag review's heading shows the tag's name with its Latin name in italics (it wrapped a path,
+    which never has brackets). `people.py` says `pattern=`, where FastAPI deprecated `regex=`.
+  - *Left on purpose.* Search's one OR over filename, caption, tags and camera. As a UNION it takes
+    0.6 ms instead of 193-213 ms for a word nothing matches ("zzzqq", "d500") and 2.1 ms instead of
+    133 for "Great Blue", but 124 ms instead of 0.9 for a word that matches many ("nikon"). The
+    server's own settings (`shared_buffers` 2 GB is under the 2.1 GB of HNSW indexes; WAL
+    compression is off). `suggest_tags_bulk` has no screen but is 3.3's. Next by database time:
+    the sweep's nearest-neighbour join (28 s a run), embeddings read back as text (6.3 million
+    rows, 398 s) and parsed in Python, Tag review's per-tag scans (93 ms x 2,049 calls) and
+    `embed_status` (three scans, 256 ms a call).
+- **Face review opens the photo again** (2026-12-19). The redesign (`bc9fd09`) had dropped
+  double-click-to-open; only the Unknown cluster kept a hover eye button. Double-clicking a face
+  now opens the photo viewer from Unknown (clusters), Recently auto-confirmed and a person's
+  Candidates. On Confirmed a click still opens the face close-up, and double-clicking the close-up's
+  face opens the photo (the close-up closes first). The viewer now takes the keys on every view:
+  before, only Unknown ignored them, so A, Enter, I or D pressed in the viewer would have confirmed,
+  ignored or deleted the focused candidate behind it. Checked in the browser on the live library
+  with writes blocked: each view opened the photo; over Candidates, ArrowRight, A, Enter and D moved
+  nothing and sent nothing (ArrowRight moves focus once the viewer is closed); an Unknown cluster
+  still read 20 / 20 included after a double-click, since its two clicks toggle a face out and back
+  in. On a Confirmed tile the first click opens the close-up, so a double-click reaches the photo
+  only when the second click lands on the close-up's face.
+- **Indexing: fewer reads, a thread count, a GPU kept busy** (2026-12-20). Rebuild of a big
+  folder was estimated at 19–20 hours, mostly reading the same files again from the D: hard drive
+  (7 JPEGs/s with one reader, 15/s with twelve). Five changes; every speed below is measured on
+  the real library unless it says estimated, and none wrote to the library or the database.
+  - *Maintenance › Indexing threads* (1 to the machine's 12): saved in `app_settings`, applied at
+    once to a run in progress (`indexing.gate` counts the photos being worked on and is checked
+    again whenever the number changes: lowering it lets the ones started finish, raising it starts
+    waiting ones at once). Scan, thumbnails, fingerprints, faces and search vectors all go through
+    it, and their CPU work runs on 12 threads of `indexing.POOL` at below-normal priority (a pool
+    thread reads priority −1 where the main thread reads 0), so a game or fernKam's own window wins
+    a core they both want. One file over 48 MB is read at a time (`indexing.disk`): on that drive
+    four readers of big files gave 25 MB/s and one gave 88 MB/s. Replaces the env settings
+    `FERNKAM_FACE_CONCURRENCY` and `FERNKAM_THUMB_CONCURRENCY`. `tests/test_indexing.py`.
+  - *Fingerprints skip unchanged files.* Rebuild's step used to read every byte of every file.
+    It now hashes a file only if it has no fingerprint, no recorded read time, or its modified time
+    is more than the scan's 2 s slack away from the one fernKam recorded when it last read it (the
+    rule the scan and the metadata refresh already use; the file size is not used, it goes stale
+    when metadata is written into a file). Over all 125,612 files the check took **5.5 s on 4
+    threads, 7.6 s on 12**, and **0 files** needed a new fingerprint. Not covered: a file
+    changed with its modified time put back.
+  - *Thumbnails decode once.* The four sizes were made by four separate opens of the original,
+    one photo at a time. Now one decode feeds all four, 12 photos at once. The output is
+    **byte-identical** (704 of 704 files over one real folder; the test compares synthetic
+    JPEG-with-EXIF-turn, 16-bit TIFF, palette PNG and unreadable files with a verbatim copy of the
+    old code), because Thumbnail refresh compares a regenerated thumbnail with the cached one and
+    treats a difference over 1.5 as an edited photo, forgetting its faces and vectors: JPEG
+    `draft` decoding and chained sizes (1.9) and WebP encoder method 2 (2.0) both exceeded it, so
+    neither is used. The real backfill job on `Ordered by Dates/2019/05` (176 JPEGs, 725 MB, files
+    in the page cache): **2.2–2.3 photos/s before, 8.0–8.3 on 12 threads** (4.9 on 4, 1.6 on 1). The
+    drive reads that folder cold at 40 MB/s (17.9 s), about 9.8 photos/s, so the job is close to
+    the drive's own limit. Per photo on one thread: JPEG 810 → 682 ms, TIFF 1,159 → 812, NEF
+    1,371 → 913. Not applied: WebP method 2 encodes the xl size 2.8x faster (87 ms against 240;
+    sm 3 against 11, md 11 against 30, lg 41 against 112) for 2.4–2.7% more bytes and 0.3 dB lower
+    PSNR (xl 38.58 against 38.90), but its md differs from method 4's by 2.03 on average, so the
+    refresh's comparison would first have to tolerate that.
+  - *Faces: new photos only, two models.* The Faces step scans photos with no scan yet, 2,919
+    images today, unless "scan photos again that were already scanned" is ticked (it used to redo
+    all of them). InsightFace now loads detection and recognition only; the age/sex and two
+    landmark models ran for every photo and nothing reads them: 25.9 → 15.5 ms per photo on the GPU
+    thread (90 random JPEGs; same faces, same boxes and scores, embeddings differing by 0.000000).
+    The scan runs a few at a time through the gate with no batch of 50 to wait for. Not measured
+    end to end: reading from the drive limits it to about 7–15 photos/s, under the GPU's 64.
+    `tests/test_scan_faces.py`.
+  - *Vectors: decode ahead of the GPU.* Each chunk's thumbnails are read and preprocessed on the
+    pool while the GPU runs the previous chunk, and its rows are written while it runs the next
+    (`embed_index.embed_chunks`; one inference thread and one input shape per model, as before).
+    On 320 random photos each, no writes: **CLIP 139 → 267–287 photos/s (2.06x), SigLIP 2 11.5 →
+    15.5 (1.34x), BioCLIP 2 65 → 103 (1.56x)**, vectors identical (largest difference 0.000000).
+    SigLIP 2 is now bound by the GPU itself (64 ms a photo). Not done: decoding each photo once
+    for all three models (decode is no longer what the GPU waits for).
+    **Videos were the hidden cost.** 9,234 of that folder's 43,119 files are videos, which get
+    only an "md" poster at import (0 of 300 sampled had "lg"), so SigLIP 2, which reads "lg",
+    ran ffmpeg for each of them, one after another inside a chunk, on every run: 0.40 s each
+    (12 sampled), ≈62 min of the 2 h 22 that Rebuild's vector step took. The poster is now made on a pool thread
+    ahead of the GPU and kept on disk (`load_photo_image`; a file change already deletes every
+    cached size of that photo). A sample a quarter videos, SigLIP 2, no writes: **5.3–5.5 → 14.2
+    photos/s (2.6x)**, the same vectors. Database writes were not the cost: 0.90 ms a row for
+    CLIP and 1.50 ms for the others, from `pg_stat_statements`, about 3 min for the folder.
+    `tests/test_embed_pipeline.py` (order, unreadable photos, cancel, a failing GPU call leaves
+    no write running, overlap, a made thumbnail is kept).
+  - The real run of 2026-12-20 on the 43,119-file folder, old code: scan 48 s, metadata 51 min,
+    fingerprints **3 h 08**, thumbnails **8 h 56** (33,885 photos, 1.05 a second), vectors
+    **2 h 22**, then the face redo cancelled at 5,400 of 33,885 photos after 10.5 min (8.6 a
+    second) having found 17 faces. From the measurements above, a repeat should take:
+    fingerprints seconds; thumbnails 1.1–1.5 h (estimated: 6.5–8.2 photos a second from the warm
+    12-thread job and the single-thread JPEG, TIFF and RAW times; the drive reads a sample folder
+    cold at 40 MB/s, which caps JPEGs near 10 a second); vectors about 1 h (SigLIP 2 at the mixed
+    14.2 a second = 51 min, CLIP and BioCLIP 2 about 10 more, estimated); faces only the 2,919
+    never scanned. A full repeat is not run: these are not measured end to end.
+- **Face review stops offering a person already confirmed in the photo** (2026-12-20). One person
+  is one face per photo (a twins tag may repeat), but they were offered again three ways: the sweep
+  promoted a face to "suggested" without looking at the photo's other faces (only auto-confirm had
+  that guard), the person-by-person grid listed such faces with a warning triangle, and confirming
+  a face left its photo's other suggestions of that person standing. Measured read-only on the live
+  library: 59 of 4,194 suggested faces (48 photos, 11 people) named a person already confirmed in
+  their photo, and the grid held 168 flagged tiles of 8,928 at 35% and over (72 of 2,597 at 50% and
+  over), concentrated in a few people: one had 27 of its 47 tiles at 50% and over flagged, another
+  7 of 8. Now `/candidates` leaves out every face from a photo where that person is confirmed (in
+  SQL, so they no longer use up the 500 the page asks for), the sweep resets such suggestions before
+  it commits, and confirming a face, one or a batch, resets that photo's (`drop_clashing_suggestions`).
+  The review page drops the triangle and, once a face is confirmed, the rest of that photo's tiles.
+  Checked on the real library: 59 suggestions would be reset and a second pass finds none; for the
+  six people with the most flagged tiles the grid offers 223 of 262, 16 of 31, 358 of 365, 72 of 78,
+  0 of 4 and 60 of 64, none from a photo with them confirmed; over HTTP the response has no
+  `conflict` field and the counts match. In the browser (1400x900, the page's silent pre-birth
+  clean-up call answered locally so nothing was written): 500 tiles, no triangles, no console
+  errors. The 59 clear at the next sweep (Auto Sweep, or after a face scan); the grid is right as
+  soon as the backend restarts. `tests/test_face_clash.py` (both queries, a twins tag, a person with
+  no centroid, one photo's suggestion left alone while another is cleaned). Left as it was:
+  approving a whole cluster marks the extra copies in one photo as ignored.
+- **Smart albums removed; one search box** (2026-12-21). The 12 saved entries were one tag each, 8
+  of them pointing at tags deleted in a tag reorganization and so empty. Page, side-bar entry,
+  "Save as Smart Album", `/api/saved-searches` and the table (migration 0041, applied at the next
+  start) are gone; the entries are kept in `backend/data/backups/smart_albums_removed_2026-12-21.json`.
+  **Find anything** (Ctrl+K) is now the one way into search: Discover left the side bar and is named
+  **Picture search**, the page behind the box. The box heads its two photo searches "What the
+  picture shows" (10 previews, from 3 letters) and "Words on the photo", pictures first so Enter on
+  a description reaches them, words first when the text has a number (a file name, a camera).
+  Checked: 0041 run on the live database inside a transaction and rolled back (12 rows, dropped,
+  recreated empty, 12 again), 47 of 47 test files, svelte-check 0 errors, and in the browser at
+  1400x900: previews and 1,000 results for a description, a file name led with the words search,
+  `/smart-albums` 404s, no console errors.
 - **Ready to share** (2026-12-09). Every version of every file and every commit message was
   scanned for personal details and secrets: a personal test video and old local database
   passwords were found in early commits and removed from the whole history, along with paths
@@ -1586,6 +1758,43 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
 - **Ideas strip in the cull** (suggested crops from qwen3-vl, a few looks), as previews only
   and only for the best frame of each burst. Extra JPG files would clutter the shoot, and a
   `-crop.jpg` would count as a keeper for Remove non-keep RAW.
+
+---
+
+## A window, not a web page: the layout revamp · DONE (first stage)
+
+Review deck: `Documents\fernKam layout ideas\fernKam-layout-ideas.pdf` (16 pages). Everything the
+user approved is in; what they declined is not (viewer panel order, queue layout, colour roles,
+captions off, justified rows). Backup before starting: git tag `pre-layout-revamp` and
+`Documents\fernKam backup 2026-12-17\` (old exe + old `frontend/build`).
+
+| Page | Change | Result | Status |
+|---|---|---|---|
+| 4 | One row of chrome | Back/Forward, **Find anything**, running-task pill, outside-changes pill in one 36 px row; the status bar is gone (the photo count moved into the library toolbar) | DONE |
+| 5 | Shorter rail with badges | 176 px rail with names and counts (File shoots 4, Tag review 110, Face review 22.9k, Changed outside), folds to 56 px; folds by itself under 1100 px | DONE |
+| 6 | Find anything (Ctrl+K) | tags, albums, people, smart albums, pages, recent, plus photos by words and by look (BioCLIP/SigLIP thumbnails after 600 ms) | DONE |
+| 7 | Home says what is waiting | new `GET /api/summary`: **0.46 s** warm (1.53 s on the first, cold call), polled at most every 10 s and every 60 s; Home shows the queues, the library card, the newest waiting shoots with a cover | DONE |
+| 8 | Calmer toolbar | one wrapping bar (breadcrumb, count, Grid/Map, sort, Filter menu, size slider, panel, Cull); the six sidebar tabs are an icon row. Captions and row shape unchanged on purpose | DONE |
+| 10 | Cull with the guess in front | fernKam's guess with one key (Enter), also-looks-like, Recent, search, groups folded away; `?` shows the keys; the filmstrip marks bursts (sharpest in amber), stars, rejects and To do | DONE |
+| — | Latin names in italics | `Latin.svelte` everywhere a species name is shown; `(aka Other)` is not mistaken for Latin | DONE |
+| — | Danger zone, one name for the scan, caption contrast | Reset database moved from Home to Maintenance > Danger zone; "Scan library" everywhere; caption dates and sizes zinc-500/600 → zinc-400 | DONE |
+| 14 | Window memory, Alt+←/→, fold below 1100 px | the launcher saves size, position and maximised to `backend/data/window.json` and drops a position that is no longer on a screen; back/forward keys; sidebar and rail fold at 1100 px | DONE (exe check pending, see below) |
+
+Checked in a browser at 1400×900 and 900×600 against the live catalogue (125,644 photos; 110 tags
+to verify, 42,780 suggestions, 22,917 faces, 4 shoots with 121 shots), `svelte-check` 0 errors, and
+`window.json` written by the rebuilt exe on a clean close (`x -2854, y 368, w 1856, h 1165`, the
+position the user had left the window at).
+
+Not done, on purpose:
+
+- **Frameless title bar.** pywebview on Windows only drops the border (`FormBorderStyle.None`): no
+  edge resizing, no snapping, no native buttons. Faking those over the JS bridge would cost
+  resizing and Win+arrows in the exe every day to save about 30 px, so the native title bar stays.
+- **Mouse side buttons for back/forward.** WebView2 may already handle them; adding a handler
+  risks going back twice. Not tried.
+
+Not checked in the exe window (computer-use access to it was declined): Alt+←/→ there (it goes
+back exactly one page in the browser), reopening at the saved size.
 
 ---
 

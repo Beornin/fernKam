@@ -83,6 +83,7 @@ def _resolve_project_root() -> Path:
 
 PROJECT_ROOT = _resolve_project_root()
 BACKEND_DIR = PROJECT_ROOT / "backend"
+WINDOW_STATE = BACKEND_DIR / "data" / "window.json"  # last size/position (data/ is git-ignored)
 ICON_PATH = PROJECT_ROOT / "assets" / "fernkam.ico"
 LOG_PATH = PROJECT_ROOT / "logs" / "launcher.log"
 BACKEND_PORT = 8000
@@ -423,12 +424,42 @@ def main():
 
     closing = threading.Event()
 
+    # Remember where the window was: size, position, maximised. The events hand over the numbers,
+    # so nothing touches the window while it closes (that would wait on the GUI thread).
+    # ponytail: a maximise can report its screen-size before the "maximised" flag lands, so the
+    # saved "normal" size may then be the full screen; harmless, it still fits.
+    win = {"max": False, "min": False}
+    start = {}
+    try:
+        s = json.loads(WINDOW_STATE.read_text(encoding="utf-8"))
+        win.update(s)
+        if "w" in s:
+            start = {"width": max(900, int(s["w"])), "height": max(600, int(s["h"]))}
+        if "x" in s and any(m.x <= s["x"] + 100 < m.x + m.width and m.y <= s["y"] + 20 < m.y + m.height
+                            for m in webview.screens):
+            start.update(x=int(s["x"]), y=int(s["y"]))  # only if that spot is still on a screen (monitor unplugged?)
+        start["maximized"] = bool(s.get("max"))
+    except Exception:
+        pass
+
+    def _remember(**kw):
+        if not (win["max"] or win["min"]):
+            win.update(kw)
+
+    def _save_window():
+        try:
+            WINDOW_STATE.parent.mkdir(parents=True, exist_ok=True)
+            WINDOW_STATE.write_text(json.dumps({k: win[k] for k in ("x", "y", "w", "h", "max") if k in win}), encoding="utf-8")
+        except Exception:
+            pass
+
     def _on_closing():
         # Runs on the pywebview window's own close (X button) — this is the
         # primary shutdown path once packaged (no console to Ctrl+C). The
         # window waits for this handler, so it closes last: after the
         # backend tree is killed and nothing answers on its port any more.
         closing.set()
+        _save_window()
         _kill_tree(backend_proc)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -449,11 +480,16 @@ def main():
             window.destroy()
 
     window = webview.create_window(
-        "fernKam", html=SPLASH_HTML, width=1400, height=900, min_size=(900, 600),
+        "fernKam", html=SPLASH_HTML, **{"width": 1400, "height": 900, **start}, min_size=(900, 600),
         background_color="#14161a", js_api=_Api(),
     )
 
     window.events.closing += _on_closing
+    window.events.resized += lambda w, h: _remember(w=w, h=h)
+    window.events.moved += lambda x, y: _remember(x=x, y=y)
+    window.events.maximized += lambda: win.update(max=True)
+    window.events.minimized += lambda: win.update(min=True)
+    window.events.restored += lambda: win.update(max=False, min=False)
 
     def _watchdog():
         # Backend dying unexpectedly (after the real app already loaded)

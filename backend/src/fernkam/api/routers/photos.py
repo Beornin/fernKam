@@ -236,16 +236,6 @@ async def get_photo(photo_id: int, db: DB) -> PhotoDetail:
     return detail
 
 
-async def _get_photo_for_write(db: DB, photo_id: int) -> Optional[Photo]:
-    return (
-        await db.execute(
-            select(Photo)
-            .where(Photo.id == photo_id)
-            .options(selectinload(Photo.photo_tags).selectinload(PhotoTag.tag))
-        )
-    ).scalar_one_or_none()
-
-
 # ── Date inference helpers ──────────────────────────────────────────────────
 
 # Regex patterns tried in priority order against the filename stem.
@@ -547,13 +537,14 @@ async def _detect_and_suggest(photo_id: int, db: DB) -> tuple[list[FaceOut], int
     # Hand the connection back before the slow part. Everything so far was a
     # read, but the session's open transaction would otherwise pin a pooled
     # connection "idle in transaction" through the decode and the wait for the
-    # single FACE_EXECUTOR worker — and a scan runs FERNKAM_FACE_CONCURRENCY
-    # (default max(4, CPU count)) of these at once, draining the 50-connection
+    # single FACE_EXECUTOR worker — and a scan runs up to the Indexing threads
+    # setting of these at once, draining the 50-connection
     # pool the UI shares for no throughput gain.
     await db.commit()
 
-    # ── Step 1: Decode image (default pool — runs in parallel with other decodes) ──
-    img_bgr = await loop.run_in_executor(None, decode_image, src)
+    # ── Step 1: Decode image (indexing pool — runs in parallel with other decodes) ──
+    from fernkam import indexing
+    img_bgr = await loop.run_in_executor(indexing.POOL, decode_image, src)
     if img_bgr is None:
         await db.execute(update(Photo).where(Photo.id == photo_id).values(faces_scanned_at=datetime.now(timezone.utc)))
         await db.commit()
@@ -750,21 +741,6 @@ async def batch_detect_faces(photo_ids: list[int], db: DB) -> BatchDetectResult:
         processed=processed, faces_found=faces_found,
         suggested=suggested, errors=errors, details=details,
     )
-
-
-@router.post("/batch-detect-all")
-async def batch_detect_all_faces(db: DB) -> dict:
-    """Detect faces in all unscanned photos.
-
-    Delegates to the /sync/scan-faces background task and returns immediately
-    with a task_id. The blocking serial implementation has been removed to
-    prevent long-running HTTP connections on large libraries.
-    """
-    from fernkam.api.routers.sync import scan_faces as _scan_faces
-    from fernkam.api.routers.sync import ScanFacesRequest
-
-    result = await _scan_faces(db, ScanFacesRequest())
-    return result
 
 
 @router.post("/{photo_id}/trash")

@@ -223,9 +223,9 @@
 					<!-- Caption strip -->
 					<div class="px-1.5 py-1 bg-zinc-900 text-left" style="min-height:44px">
 						<p class="text-[11px] text-zinc-300 truncate leading-tight">{photo.filename}</p>
-						<p class="text-[10px] text-zinc-500 leading-tight mt-0.5">{formatDate(photo.taken_at)}</p>
+						<p class="text-[10px] text-zinc-400 leading-tight mt-0.5">{formatDate(photo.taken_at)}</p>
 						{#if photo.file_size}
-							<p class="text-[10px] text-zinc-600 leading-tight">{formatBytes(photo.file_size)}</p>
+							<p class="text-[10px] text-zinc-400 leading-tight">{formatBytes(photo.file_size)}</p>
 						{/if}
 					</div>
 				</button>

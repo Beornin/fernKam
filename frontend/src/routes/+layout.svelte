@@ -1,23 +1,23 @@
 ﻿<script lang="ts">
 	import { ask, toast } from '$lib/dialog.svelte';
 	import AppDialog from '$lib/components/AppDialog.svelte';
+	import CommandPalette from '$lib/components/CommandPalette.svelte';
+	import ThumbSlider from '$lib/components/ThumbSlider.svelte';
 import '../app.css';
 import { page } from '$app/stores';
-import { Images, Tag, Users, FolderOpen, Search, Activity, MapPin, RefreshCw, Power, ScanFace, ZoomIn, Bug, Workflow, Bookmark, Copy, CalendarDays, CalendarClock, Layers, Star, Wrench, Settings, ChevronDown, Database,
-	Sparkles, FileDiff, Tags, FolderInput
-} from '@lucide/svelte';
+import { afterNavigate } from '$app/navigation';
+import { Power, Wrench, ChevronRight, ChevronLeft, ChevronsLeft, ChevronsRight, Search, FileDiff } from '@lucide/svelte';
 import { onMount, onDestroy } from 'svelte';
-import { thumbSizeStore, statusCountStore, libraryVersionStore } from '$lib/stores';
-import { inferTab } from '$lib/shellFilters';
+import { statusCountStore, libraryVersionStore } from '$lib/stores';
+import { waitingStore, refreshWaiting } from '$lib/waiting';
+import { railMain, railQueues, toolsItems, settingsItem, type NavItem } from '$lib/nav';
 
 let { children } = $props();
 
-let thumbSize = $state(180);
-const unsubThumb = thumbSizeStore.subscribe(v => { thumbSize = v; });
-
-let taskMessage = $state('No active process');
+let taskMessage = $state('');
 let taskRunning = $state(false);
 let taskInterval: ReturnType<typeof setInterval>;
+let waitingInterval: ReturnType<typeof setInterval>;
 // Files edited outside fernKam since the user last looked (see /outside-changes).
 let outsideChanges = $state(0);
 let pollCount = 0;
@@ -31,7 +31,7 @@ async function pollTasks() {
 		const running = data.tasks ?? [];
 		if (typeof data.library_version === 'number') libraryVersionStore.set(data.library_version);
 		taskRunning = running.length > 0;
-		taskMessage = running.length > 0 ? running[0].message : 'No active process';
+		taskMessage = running.length > 0 ? running[0].message : '';
 		// Tasks that ended since the last poll (even ones too quick to see running): a toast that fades.
 		for (const t of data.ended ?? [])
 			toast(`${t.status === 'cancelled' ? 'Cancelled: ' : ''}${t.message}`, t.status === 'failed' ? 'danger' : 'default');
@@ -73,6 +73,7 @@ function actionLabel(url: string): string {
 onMount(() => {
 	pollTasks();
 	taskInterval = setInterval(pollTasks, 3000);
+	waitingInterval = setInterval(() => refreshWaiting(), 60_000);
 	const realFetch = window.fetch.bind(window);
 	window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
 		const req = realFetch(input, init);
@@ -89,8 +90,18 @@ onMount(() => {
 
 onDestroy(() => {
 	clearInterval(taskInterval);
-	unsubThumb();
+	clearInterval(waitingInterval);
 });
+
+// The counts behind the badges change when you finish something, so ask again after each move
+// (at most every 10 s) and whenever a scan changes the library.
+afterNavigate(() => {
+	refreshWaiting();
+	const nav = (window as any).navigation;
+	canBack = nav?.canGoBack ?? true;
+	canForward = nav?.canGoForward ?? true;
+});
+$effect(() => { $libraryVersionStore; refreshWaiting(true); });
 
 async function shutdown() {
 	if (!(await ask('Shutdown fernKam?'))) return;
@@ -102,41 +113,34 @@ async function shutdown() {
 	try { await fetch('/api/shutdown', { method: 'POST' }); } catch { /* expected */ }
 }
 
-const navItems = [
-	{ href: '/', label: 'Home', icon: Activity, exact: true },
-	{ href: '/photos?tab=albums', label: 'Albums', icon: FolderOpen, tab: 'albums' },
-	{ href: '/photos?tab=tags', label: 'Tags', icon: Tag, tab: 'tags' },
-	{ href: '/photos?tab=search', label: 'Search', icon: Search, tab: 'search' },
-	{ href: '/smart-albums', label: 'Smart Albums', icon: Bookmark, exact: false },
-	{ href: '/photos?tab=timeline', label: 'Timeline', icon: CalendarDays, tab: 'timeline' },
-	{ href: '/photos?tab=people', label: 'People', icon: Users, tab: 'people' },
-	{ href: '/photos?tab=labels', label: 'Labels', icon: Star, tab: 'labels' },
-	{ href: '/discover', label: 'Discover', icon: Sparkles, exact: false },
-	{ href: '/review', label: 'Face Review', icon: ScanFace, exact: false },
-	{ href: '/tag-review', label: 'Tag Review', icon: Tags, exact: false },
-	{ href: '/photos?view=map', label: 'Map', icon: MapPin, view: 'map' },
-];
+// ── Rail: names beside the icons when there is room; your choice is kept, and a narrow window
+// (fernKam's smallest is 900 px) always gets the icons.
+let winW = $state(1400);
+const wide = $derived(winW >= 1100);
+const RAIL_KEY = 'fernkam-rail';
+let railWanted = $state(typeof localStorage === 'undefined' || localStorage.getItem(RAIL_KEY) !== 'compact');
+const expanded = $derived(railWanted && wide);
+function toggleRail() {
+	railWanted = !railWanted;
+	localStorage.setItem(RAIL_KEY, railWanted ? 'wide' : 'compact');
+}
 
-// Less-frequent, tool-like destinations — grouped under the header's Tools
-// menu instead of the left rail so the rail stays focused on daily browsing.
-const toolsItems = [
-	{ href: '/maintenance', label: 'Maintenance', icon: Database },
-	{ href: '/duplicates', label: 'Duplicates', icon: Copy },
-	{ href: '/date-inference', label: 'Date Inference', icon: CalendarClock },
-	{ href: '/stacks', label: 'Stacks', icon: Layers },
-	{ href: '/workflows', label: 'Workflows', icon: Workflow },
-	{ href: '/file-shoots', label: 'File Shoots', icon: FolderInput },
-	{ href: '/outside-changes', label: 'Changed Outside fernKam', icon: FileDiff },
-	{ href: '/tasks', label: 'Tasks', icon: RefreshCw },
-	{ href: '/logs', label: 'Logs', icon: Bug },
-	// One-off tools kept on this machine only (git-ignored routes/local-*).
-	...Object.keys(import.meta.glob('./local-*/+page.svelte')).map(p => {
-		const href = p.slice(1, -'/+page.svelte'.length), name = href.slice('/local-'.length).replace(/-/g, ' ');
-		return { href, label: name[0].toUpperCase() + name.slice(1), icon: Wrench };
-	}),
-];
+/** Library goes back to where you were in it (album, tag, tab) rather than to the start. */
+let libraryHref = $state('/photos?tab=albums');
+$effect(() => { if ($page.url.pathname === '/photos') libraryHref = $page.url.pathname + $page.url.search; });
+
+function count(n: number | undefined): string {
+	if (!n) return '';
+	return n >= 10_000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k` : n.toLocaleString();
+}
+function badge(kind: NavItem['badge']): string {
+	if (kind === 'outside') return count(outsideChanges);
+	const w = $waitingStore;
+	return !kind || !w ? '' : count(w[kind]);
+}
 
 let toolsOpen = $state(false);
+let paletteOpen = $state(false);
 
 function closeToolsMenu(e: MouseEvent) {
 	if (!toolsOpen) return;
@@ -144,140 +148,173 @@ function closeToolsMenu(e: MouseEvent) {
 	if (!target.closest('[data-tools-menu]')) toolsOpen = false;
 }
 
-function isActive(item: typeof navItems[0]) {
-	if (item.exact) return $page.url.pathname === item.href;
-	if ('view' in item && item.view) {
-		return $page.url.pathname === '/photos' && $page.url.searchParams.get('view') === item.view;
-	}
-	if ('tab' in item && item.tab) {
-		return $page.url.pathname === '/photos'
-			&& $page.url.searchParams.get('view') !== 'map'
-			&& inferTab($page.url.searchParams) === item.tab;
-	}
-	return $page.url.pathname.startsWith(item.href);
+function isActive(item: NavItem) {
+	const p = $page.url.pathname;
+	return item.href === '/' ? p === '/' : p.startsWith(item.href.split('?')[0]);
 }
+
+// Back and forward: the window has no browser around it, so no back button. Alt+Left and Alt+Right
+// do the same, and Ctrl+K opens the search box from any page.
+let canBack = $state(true);
+let canForward = $state(true);
+function onKey(e: KeyboardEvent) {
+	if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); paletteOpen = !paletteOpen; }
+	else if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+		e.preventDefault();
+		if (e.key === 'ArrowLeft') history.back(); else history.forward();
+	}
+}
+
+// Pages whose grid follows the thumbnail slider, which sits in the top row for them (the Library
+// page has it in its own toolbar).
+const SLIDER_PAGES = ['/file-shoots', '/people', '/stacks', '/tag-review', '/review', '/discover', '/local-'];
+const showSlider = $derived(SLIDER_PAGES.some(p => $page.url.pathname.startsWith(p)));
 </script>
 
+{#snippet navLink(item: NavItem)}
+	{@const active = isActive(item)}
+	{@const Icon = item.icon}
+	{@const n = badge(item.badge)}
+	<a
+		href={item.href === '/photos' ? libraryHref : item.href}
+		title={expanded ? undefined : item.label}
+		aria-label={item.label}
+		class="relative h-9 flex items-center rounded-lg transition-colors group shrink-0
+			{expanded ? 'gap-2 px-2 w-full' : 'justify-center w-10'}
+			{active ? 'bg-amber-500/20 text-amber-400' : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800'}"
+	>
+		<Icon size={18} class="shrink-0" />
+		{#if expanded}
+			<span class="text-[12.5px] truncate">{item.label}</span>
+			{#if n}<span class="ml-auto text-[10px] leading-none px-1.5 py-1 rounded-full bg-zinc-800 text-zinc-300 shrink-0">{n}</span>{/if}
+		{:else}
+			{#if n}<span class="absolute -top-0.5 -right-0.5 min-w-4 h-4 px-1 rounded-full bg-amber-500 text-zinc-950 text-[9px] font-semibold flex items-center justify-center">{n}</span>{/if}
+			<span class="pointer-events-none absolute left-full ml-2 px-2 py-1 rounded bg-zinc-800 text-zinc-200 text-xs whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity z-50 shadow-lg">{item.label}</span>
+		{/if}
+	</a>
+{/snippet}
+
 <div class="flex h-screen overflow-hidden bg-zinc-950">
-	<!-- Slim nav rail -->
-	<aside class="w-14 shrink-0 bg-zinc-900 border-r border-zinc-800 flex flex-col items-center py-2 gap-0.5 z-10">
-		<!-- Logo -->
-		<a href="/" class="w-10 h-10 flex items-center justify-center mb-1 hover:opacity-80 transition-opacity" title="fernKam">
-			<img src="/favicon.svg" alt="fernKam" class="w-8 h-8" />
+	<!-- Rail: where you go, with what is waiting beside it -->
+	<aside class="shrink-0 bg-zinc-900 border-r border-zinc-800 flex flex-col py-2 gap-0.5 z-30 {expanded ? 'w-44 px-2' : 'w-14 items-center'}">
+		<a href="/" class="h-10 flex items-center mb-1 hover:opacity-80 transition-opacity {expanded ? 'gap-2 px-1.5' : 'justify-center w-10'}" title="fernKam">
+			<img src="/favicon.svg" alt="fernKam" class="w-7 h-7 shrink-0" />
+			{#if expanded}<span class="text-sm font-semibold text-zinc-100">fernKam</span>{/if}
 		</a>
 
-		<!-- Nav icons -->
-		{#each navItems as item}
-			{@const active = isActive(item)}
-			{@const Icon = item.icon}
-			<a
-				href={item.href}
-				title={item.label}
-				class="relative w-10 h-10 flex items-center justify-center rounded-lg transition-colors group
-					{active ? 'bg-amber-500/20 text-amber-400' : 'text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800'}"
-			>
-				<Icon size={18} />
-				<span class="pointer-events-none absolute left-full ml-2 px-2 py-1 rounded bg-zinc-800 text-zinc-200 text-xs whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity z-50 shadow-lg">
-					{item.label}
-				</span>
-			</a>
-		{/each}
+		{#each railMain as item}{@render navLink(item)}{/each}
+		<div class="my-1.5 h-px bg-zinc-800 shrink-0 {expanded ? 'mx-1' : 'w-6'}"></div>
+		{#each railQueues as item}{@render navLink(item)}{/each}
 
-		<!-- Spacer -->
 		<div class="flex-1"></div>
 
-		<!-- Shutdown -->
+		<!-- Tools: what the top bar's menu held -->
+		<div class="relative {expanded ? 'w-full' : ''}" data-tools-menu>
+			<button
+				onclick={() => toolsOpen = !toolsOpen}
+				title={expanded ? undefined : 'Tools'}
+				aria-label="Tools"
+				class="h-9 flex items-center rounded-lg transition-colors text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800
+					{expanded ? 'gap-2.5 px-2.5 w-full' : 'justify-center w-10'} {toolsOpen ? 'bg-zinc-800 text-zinc-100' : ''}"
+			>
+				<Wrench size={18} class="shrink-0" />
+				{#if expanded}<span class="text-[13px]">Tools</span><ChevronRight size={14} class="ml-auto" />{/if}
+				{#if !expanded && outsideChanges > 0}<span class="absolute top-1 right-1 w-2 h-2 rounded-full bg-sky-400"></span>{/if}
+			</button>
+			{#if toolsOpen}
+				<div class="absolute left-full bottom-0 ml-2 w-60 max-h-[80vh] overflow-y-auto bg-zinc-900 border border-zinc-800 rounded-lg shadow-xl py-1 z-50">
+					{#each toolsItems as item}
+						{@const Icon = item.icon}
+						{@const n = badge(item.badge)}
+						<a
+							href={item.href}
+							onclick={() => toolsOpen = false}
+							class="flex items-center gap-2 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 hover:text-amber-300 transition-colors"
+						>
+							<Icon size={14} /> {item.label}
+							{#if n}<span class="ml-auto text-[11px] leading-none px-1.5 py-1 rounded-full bg-sky-500/15 text-sky-300">{n}</span>{/if}
+						</a>
+					{/each}
+				</div>
+			{/if}
+		</div>
+
+		{@render navLink(settingsItem)}
+
 		<button
 			onclick={shutdown}
-			title="Shutdown fernKam"
-			class="w-10 h-10 flex items-center justify-center rounded-lg text-zinc-600 hover:text-red-400 hover:bg-zinc-800 transition-colors"
+			title={expanded ? undefined : 'Shutdown fernKam'}
+			aria-label="Shutdown fernKam"
+			class="h-9 flex items-center rounded-lg text-zinc-500 hover:text-red-400 hover:bg-zinc-800 transition-colors shrink-0
+				{expanded ? 'gap-2.5 px-2.5 w-full' : 'justify-center w-10'}"
 		>
-			<Power size={16} />
+			<Power size={17} class="shrink-0" />
+			{#if expanded}<span class="text-[13px]">Quit</span>{/if}
 		</button>
+
+		{#if wide}
+			<button
+				onclick={toggleRail}
+				title={railWanted ? 'Show icons only' : 'Show names'}
+				aria-label={railWanted ? 'Show icons only' : 'Show names'}
+				class="h-7 flex items-center rounded-lg text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 transition-colors shrink-0
+					{expanded ? 'px-2.5 w-full justify-end' : 'justify-center w-10'}"
+			>
+				{#if expanded}<ChevronsLeft size={15} />{:else}<ChevronsRight size={15} />{/if}
+			</button>
+		{/if}
 	</aside>
 
-	<!-- Content + status bar -->
-	<div class="flex flex-col flex-1 overflow-hidden">
-		<!-- Top header bar: Tools / Settings (digiKam-style menu, separate from the browsing rail) -->
-		<div class="shrink-0 h-9 bg-zinc-900 border-b border-zinc-800 flex items-center justify-end px-2 gap-1 relative z-20">
-			<div class="relative" data-tools-menu>
-				<button
-					onclick={() => toolsOpen = !toolsOpen}
-					class="flex items-center gap-1 px-2 py-1 rounded text-xs text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 transition-colors"
-				>
-					<Wrench size={13} /> Tools <ChevronDown size={12} class={toolsOpen ? 'rotate-180 transition-transform' : 'transition-transform'} />
+	<div class="flex flex-col flex-1 overflow-hidden min-w-0">
+		<!-- One top row: back and forward, the search box, and what is running -->
+		<div class="shrink-0 h-9 bg-zinc-900 border-b border-zinc-800 flex items-center gap-2 px-2 relative z-20">
+			<button onclick={() => history.back()} disabled={!canBack} title="Back (Alt+←)" aria-label="Back"
+				class="p-1.5 rounded text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"><ChevronLeft size={16} /></button>
+			<button onclick={() => history.forward()} disabled={!canForward} title="Forward (Alt+→)" aria-label="Forward"
+				class="p-1.5 rounded text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"><ChevronRight size={16} /></button>
+
+			<div class="flex-1 flex justify-center min-w-0">
+				<button onclick={() => paletteOpen = true}
+					class="w-full max-w-[440px] min-w-[150px] h-6 flex items-center gap-2 px-3 rounded-full bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-400 text-xs transition-colors">
+					<Search size={13} class="shrink-0" />
+					<span class="truncate">Find anything</span>
+					<kbd class="ml-auto text-[10px] px-1.5 rounded border border-zinc-600 text-zinc-400 shrink-0">Ctrl K</kbd>
 				</button>
-				{#if toolsOpen}
-					<div class="absolute right-0 top-full mt-1 w-48 bg-zinc-900 border border-zinc-800 rounded-lg shadow-xl py-1 z-30">
-						{#each toolsItems as item}
-							{@const Icon = item.icon}
-							<a
-								href={item.href}
-								onclick={() => toolsOpen = false}
-								class="flex items-center gap-2 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 hover:text-amber-300 transition-colors"
-							>
-								<Icon size={14} /> {item.label}
-							</a>
-						{/each}
+			</div>
+
+			<div class="flex items-center gap-3 min-w-0 shrink-0 justify-end">
+				{#if taskRunning || actions.length}
+					<div class="flex items-center gap-2 min-w-0 max-w-[340px] px-2.5 py-0.5 rounded-full bg-zinc-800 text-xs">
+						<div class="w-3 h-3 border border-amber-500 border-t-transparent rounded-full animate-spin shrink-0"></div>
+						<span class="text-amber-400 truncate">{[...(taskRunning ? [taskMessage] : []), ...actions.map(a => a.label)].join(' · ')}</span>
 					</div>
 				{/if}
+				{#if outsideChanges > 0}
+					<a
+						href="/outside-changes"
+						class="shrink-0 flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 hover:bg-sky-500/25 transition-colors text-xs"
+						title="{outsideChanges} {outsideChanges === 1 ? 'photo' : 'photos'} edited outside fernKam; fernKam picked up the changes"
+					>
+						<FileDiff size={12} />
+						{outsideChanges}{#if wide}&nbsp;changed outside fernKam{/if}
+					</a>
+				{/if}
+				{#if $statusCountStore && $page.url.pathname !== '/photos' && wide}
+					<span class="text-xs text-zinc-400 truncate max-w-[220px]">{$statusCountStore}</span>
+				{/if}
+				{#if showSlider}<ThumbSlider />{/if}
 			</div>
-			<a
-				href="/settings"
-				title="Settings"
-				class="flex items-center gap-1 px-2 py-1 rounded text-xs text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 transition-colors"
-			>
-				<Settings size={13} /> Settings
-			</a>
 		</div>
 
 		<main class="flex-1 overflow-y-auto bg-zinc-950">
 			{@render children()}
 		</main>
-
-		<!-- Bottom status bar -->
-		<div class="shrink-0 h-8 bg-zinc-900 border-t border-zinc-800 flex items-center px-3 gap-3 text-xs text-zinc-500 select-none">
-			<!-- Item count from page context -->
-			<span class="text-zinc-600 min-w-0 truncate">{$statusCountStore || ''}</span>
-
-			<!-- Task status (center) -->
-			<div class="flex-1 flex items-center justify-center gap-2 min-w-0">
-				{#if taskRunning || actions.length}
-					<div class="w-3 h-3 border border-amber-500 border-t-transparent rounded-full animate-spin shrink-0"></div>
-					<span class="text-amber-400 truncate">{[...(taskRunning ? [taskMessage] : []), ...actions.map(a => a.label)].join(' · ')}</span>
-				{:else}
-					<span class="text-zinc-600 truncate">{taskMessage}</span>
-				{/if}
-			</div>
-
-			{#if outsideChanges > 0}
-				<a
-					href="/outside-changes"
-					class="shrink-0 flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 hover:bg-sky-500/25 transition-colors"
-					title="Files were edited outside fernKam; fernKam picked up the changes"
-				>
-					<FileDiff size={12} />
-					{outsideChanges} {outsideChanges === 1 ? 'photo' : 'photos'} changed outside fernKam
-				</a>
-			{/if}
-
-			<!-- Thumb size slider (right) -->
-			<div class="flex items-center gap-1.5 shrink-0">
-				<ZoomIn size={11} class="text-zinc-600" />
-				<input
-					type="range" min="80" max="400" step="20"
-					value={thumbSize}
-					oninput={(e) => thumbSizeStore.set(Number(e.currentTarget.value))}
-					class="w-20 accent-amber-500 cursor-pointer h-1"
-					title="Thumbnail size"
-				/>
-				<span class="text-zinc-600 w-8 text-right">{thumbSize}px</span>
-			</div>
-		</div>
 	</div>
 </div>
 
-<svelte:window onclick={closeToolsMenu} />
+<svelte:window bind:innerWidth={winW} onclick={closeToolsMenu} onkeydown={onKey} />
+
+<CommandPalette bind:open={paletteOpen} />
 
 <!-- One mounted dialog host for the whole app (replaces window.alert/confirm) -->
 <AppDialog />

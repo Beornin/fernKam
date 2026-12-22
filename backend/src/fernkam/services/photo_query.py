@@ -1,8 +1,8 @@
 """Shared photo query builder.
 
 Single source of truth for filtering/searching the `photos` table. Used by the
-/photos list endpoint, the /search endpoint, and (later) smart albums, so that
-new filters only need to be implemented once.
+/photos list endpoint and the /search endpoint, so that new filters only need to
+be implemented once.
 
 Search (`text`) matches across:
   - filename + title + caption   (weighted full-text via search_tsv GIN index)

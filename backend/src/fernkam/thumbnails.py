@@ -185,20 +185,38 @@ def generate_thumbnail_bytes(
                     pass
 
     try:
-        if ext in RAW_EXTENSIONS:
-            img = _open_raw_as_pil(src)
-        else:
-            img = Image.open(src)
-        img = ImageOps.exif_transpose(img)
-        img.thumbnail(SIZES[size], Image.LANCZOS)
-        if img.mode not in ("RGB", "L"):
-            img = img.convert("RGB")
-        from io import BytesIO
-        buf = BytesIO()
-        img.save(buf, "WEBP", quality=82, method=4)
-        return buf.getvalue()
+        return _webp(_decoded(src), size)
     except Exception:
         return None
+
+
+def _decoded(src: Path) -> "Image.Image":
+    """The image decoded and upright (a RAW file: its embedded preview)."""
+    from fernkam import indexing
+    with indexing.disk(src):   # exif_transpose reads the pixels, so the lock covers the read
+        img = _open_raw_as_pil(src) if src.suffix.lower() in RAW_EXTENSIONS else Image.open(src)
+        return ImageOps.exif_transpose(img)
+
+
+def _webp(img: "Image.Image", size: str) -> bytes:
+    from io import BytesIO
+    img = img.copy()   # the picture stays whole for the next size
+    img.thumbnail(SIZES[size], Image.LANCZOS)
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    buf = BytesIO()
+    img.save(buf, "WEBP", quality=82, method=4)
+    return buf.getvalue()
+
+
+def generate_thumbnails(src: Path, sizes: Iterable[str] = ("sm", "md", "lg", "xl")) -> dict[str, bytes]:
+    """Every size of one image from one decode: the same bytes four separate generate_thumbnail_bytes
+    calls give, for a quarter of the decoding. Blocking. {} when the file cannot be read."""
+    try:
+        img = _decoded(src)
+        return {size: _webp(img, size) for size in sizes}
+    except Exception:
+        return {}
 
 
 def _resolve_ffmpeg() -> str | None:

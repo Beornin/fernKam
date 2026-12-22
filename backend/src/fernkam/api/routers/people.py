@@ -236,8 +236,8 @@ async def get_person_faces(
     db: DB,
     limit: int = Query(200, le=1000),
     offset: int = Query(0, ge=0),
-    sort: str = Query("created", regex="^(created|photo_date|score)$"),
-    dir: str = Query("desc", regex="^(asc|desc)$"),
+    sort: str = Query("created", pattern="^(created|photo_date|score)$"),
+    dir: str = Query("desc", pattern="^(asc|desc)$"),
 ) -> list[FaceOut]:
     from sqlalchemy import asc, desc, nulls_last
 

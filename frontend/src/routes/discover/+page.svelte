@@ -2,11 +2,13 @@
 	// Phase 2 UI: semantic search, visual near-duplicates, and kNN tag
 	// suggestions, sharing one results grid. Text search uses SigLIP 2 when it is
 	// indexed (CLIP otherwise); similar photos and suggestions use CLIP.
+	import Latin from '$lib/components/Latin.svelte';
 	import { api, type PhotoSummary, type SemanticHit, type TagSuggestion } from '$lib/api';
 	import PhotoGrid from '$lib/components/PhotoGrid.svelte';
 	import PhotoLightbox from '$lib/components/PhotoLightbox.svelte';
 	import { Search, Sparkles, Copy, Tag, Check, X, Loader } from '@lucide/svelte';
 	import { onMount } from 'svelte';
+	import { afterNavigate } from '$app/navigation';
 
 	let query = $state('');
 	let results = $state<PhotoSummary[]>([]);
@@ -43,9 +45,15 @@
 
 	onMount(async () => {
 		try { status = await api.semantic.status(); } catch { /* status is advisory */ }
-		// Arrived from the grid's "Find visually similar" context action.
-		const sim = new URL(window.location.href).searchParams.get('similar');
-		if (sim) await findSimilar(Number(sim));
+	});
+
+	// Arrived from the grid's "Find visually similar" or from Ctrl+K (?q=): on arrival, and again when
+	// Ctrl+K sends you here while you already are (a mount-time read ignored that).
+	afterNavigate(() => {
+		const sp = new URL(window.location.href).searchParams;
+		const sim = sp.get('similar'), words = sp.get('q');
+		if (sim) findSimilar(Number(sim));
+		else if (words) { query = words; runSearch(); }
 	});
 
 	async function runSearch() {
@@ -134,13 +142,13 @@
 	$effect(() => { if (selectedOne !== null) loadSuggestions(selectedOne); });
 </script>
 
-<svelte:head><title>Discover · fernKam</title></svelte:head>
+<svelte:head><title>Picture search · fernKam</title></svelte:head>
 
 <div class="h-full flex flex-col bg-zinc-950">
 	<header class="px-4 py-3 border-b border-zinc-800 shrink-0">
 		<div class="flex items-center gap-2 mb-3">
 			<Sparkles size={16} class="text-amber-400" />
-			<h1 class="text-sm font-semibold text-zinc-200">Discover</h1>
+			<h1 class="text-sm font-semibold text-zinc-200">Picture search</h1>
 			{#if status}
 				<span class="text-[11px] text-zinc-500 ml-2">
 					{status.embedded.toLocaleString()} / {status.total.toLocaleString()} photos indexed ({pct}%) · searching with {status.search_model}
@@ -233,7 +241,7 @@
 										? 'bg-amber-950/40 border-amber-700 text-amber-200'
 										: 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-700'}">
 								<div class="flex items-center justify-between gap-2">
-									<span class="text-[11px] truncate">{s.name}</span>
+									<span class="text-[11px] truncate"><Latin name={s.name} /></span>
 									{#if accepted.has(s.tag_id)}<Check size={11} class="shrink-0 text-amber-400" />{/if}
 								</div>
 								<div class="text-[10px] text-zinc-600 truncate">{s.path} · {s.votes} of nearest</div>

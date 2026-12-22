@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Latin from '$lib/components/Latin.svelte';
 	import { api, type TagOut } from '$lib/api';
 	import { photosChanged } from '$lib/stores';
 	import { X, Plus, Tag, ChevronRight, Search, Check } from '@lucide/svelte';
@@ -100,7 +101,7 @@
 				title={pending ? 'Not approved yet: came from the file or an import. Approve it to let tag learning use it.' : undefined}
 			>
 				<Tag size={10} class="shrink-0 {pending ? 'text-amber-400' : 'text-zinc-400'}" />
-				{tag.name}
+				<Latin name={tag.name} />
 				{#if pending}
 					<button
 						class="text-amber-400 hover:text-emerald-400 transition-colors"
@@ -154,7 +155,7 @@
 					>
 						<Tag size={11} class="text-zinc-500 shrink-0" />
 						<span class="text-xs text-zinc-400 truncate">{parentChain(tag)}</span>
-						<span class="text-xs text-zinc-200 font-medium truncate">{tag.name}</span>
+						<span class="text-xs text-zinc-200 font-medium truncate"><Latin name={tag.name} /></span>
 					</button>
 				{/each}
 			</div>

@@ -157,17 +157,6 @@ export interface StackDetail extends StackSummary {
   members: StackMember[];
 }
 
-export interface SavedSearchOut {
-  id: number;
-  name: string;
-  description: string | null;
-  filters: Record<string, unknown>;
-  sort: string;
-  pin_to_sidebar: boolean;
-  created_at: string;
-  updated_at: string;
-}
-
 export interface PhotoPage {
   total: number;
   page: number;
@@ -432,7 +421,21 @@ export interface OutsideChange {
   media_type: string;
 }
 
+export interface BackgroundTask {
+  id: string; task_type: string; status: string; message: string;
+  started_at: string; completed_at: string | null; progress: any;
+}
+
+/** What is waiting for you (GET /api/summary): the counts behind the rail's badges and Home's queues. */
+export interface Waiting {
+  photos: number; todo: number; todo_tag_id: number | null; unverified: number; suggestions: number; faces: number; outside: number;
+  shoots: number; shots: number;
+  latest_shoots: (CullShoot & { cover: number | null })[];
+  last_backup: { date: string; time: string } | null;
+}
+
 export const api = {
+  summary: () => get<Waiting>('/api/summary'),
   albums: {
     list: () => get<AlbumNode[]>('/api/albums'),
     reveal: (album_path: string) =>
@@ -504,8 +507,6 @@ export const api = {
       }),
     cameras: () => get<Array<{ id: number; make: string | null; model: string | null; label: string }>>('/api/photos/cameras'),
     lenses: () => get<Array<{ id: number; make: string | null; model: string | null; label: string }>>('/api/photos/lenses'),
-    batchDetectAll: () =>
-      fetch('/api/photos/batch-detect-all', { method: 'POST' }).then(r => r.json() as Promise<BatchDetectResult>),
     unscannedCount: () => get<{ count: number }>('/api/photos/unscanned-count'),
     trash: (id: number) =>
       fetch(`/api/photos/${id}/trash`, { method: 'POST' })
@@ -548,6 +549,10 @@ export const api = {
     groups: () => get<CullTag[]>('/api/cull/groups'),
     species: (params: { group_id?: number; q?: string }, signal?: AbortSignal) =>
       get<CullTag[]>('/api/cull/species', params, signal),
+    /** A species the tags lack, "Common (Latin)" under a Wildlife group. created false: that Latin name was already a tag. */
+    addSpecies: (body: { common: string; latin: string; parent_id: number }) =>
+      fetch('/api/cull/species', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        .then(r => okJson<{ id: number; name: string; created: boolean; note: string | null }>(r)),
     photo: (id: number, signal?: AbortSignal) => get<CullPhoto>(`/api/cull/photo/${id}`, undefined, signal),
     /** No tag_id: the To do tag. Applies to every version of each shot (NEF, PureRAW JPG, DNG). */
     tag: (body: { photo_ids: number[]; tag_id?: number; on: boolean }) =>
@@ -588,7 +593,7 @@ export const api = {
     suggestionsPeople: (params?: { min_score?: number }) =>
       get<Array<{ person_id: number; person_name: string; count: number }>>('/api/faces/suggestions/people', params),
     candidates: (params: { person_tag_id: number; limit?: number; min_score?: number }) =>
-      get<Array<{ face_id: string; photo_id: number; status: string; score: number; conflict: boolean }>>('/api/faces/candidates', params),
+      get<Array<{ face_id: string; photo_id: number; status: string; score: number }>>('/api/faces/candidates', params),
     recentAuto: (params?: { limit?: number; offset?: number }) =>
       get<FaceOut[]>('/api/faces/recent-auto', params),
     recentAutoCount: () => get<{ count: number }>('/api/faces/recent-auto/count'),
@@ -724,7 +729,10 @@ export const api = {
     status: () => get<{ file_newer_than_db: number[]; db_never_synced_to_file: number[] }>('/api/sync/status'),
     scanFaces: (body?: { album_path?: string; limit?: number }) =>
       fetch('/api/sync/scan-faces', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }).then(r => r.json() as Promise<{ task_id: string | null; queued: number; message: string }>),
-    tasks: () => get<{ tasks: Array<{ id: string; task_type: string; status: string; message: string; started_at: string; completed_at: string | null; progress: any }> }>('/api/sync/tasks'),
+    tasks: () => get<{ tasks: BackgroundTask[] }>('/api/sync/tasks'),
+    // One task, or null once the server no longer knows it. A page waiting on its own task asks
+    // for just that one: the list above reads the last 200 rows of the table on every call.
+    task: (id: string) => fetch(`/api/sync/tasks/${id}`).then(r => r.status === 404 ? null : okJson<BackgroundTask>(r)),
     cancelTask: (taskId: string) =>
       fetch(`/api/sync/tasks/${taskId}/cancel`, { method: 'POST' }).then(r => r.json() as Promise<{ cancelled: boolean }>),
     // Returns 409 when another file-mutating task is running, so this has to
@@ -734,15 +742,17 @@ export const api = {
     scanLibrary: (body?: { custom_path?: string; limit?: number }) =>
       fetch('/api/sync/scan-library', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) })
         .then(r => okJson<{ status: string; task_id: string; message: string }>(r)),
-    backfillVideoDuration: () =>
-      fetch('/api/sync/backfill-video-duration', { method: 'POST' }).then(r => r.json() as Promise<{ task_id: string; status: string; total: number }>),
     backfillThumbnails: () =>
       fetch('/api/sync/backfill-thumbnails', { method: 'POST' }).then(r => r.json() as Promise<{ task_id: string | null; queued: number; message: string }>),
     backfillCrops: () =>
       fetch('/api/sync/backfill-crops', { method: 'POST' }).then(r => r.json() as Promise<{ task_id: string | null; queued: number; message: string }>),
-    rebuild: (steps: string[], album_path: string) =>
-      fetch('/api/sync/rebuild', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ steps, album_path }) })
+    rebuild: (steps: string[], album_path: string, redo_faces = false) =>
+      fetch('/api/sync/rebuild', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ steps, album_path, redo_faces }) })
         .then(r => okJson<{ task_id: string; steps: string[] }>(r)),
+    indexingThreads: () => get<{ threads: number; max: number }>('/api/sync/indexing-threads'),
+    setIndexingThreads: (threads: number) =>
+      fetch('/api/sync/indexing-threads', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ threads }) })
+        .then(r => okJson<{ threads: number; max: number }>(r)),
     dbStats: () =>
       get<{
         db_size_bytes: number;
@@ -757,7 +767,6 @@ export const api = {
       fetch('/api/sync/rebuild-indexes', { method: 'POST' }).then(r => r.json() as Promise<{ status: string }>),
   },
   media: {
-    thumbnail: (id: number, size: 'sm' | 'md' | 'lg' = 'md') => `/media/thumbnail/${id}?size=${size}`,
     original: (id: number) => `/media/original/${id}`,
     video: (id: number) => `/media/video/${id}`,
   },
@@ -780,7 +789,6 @@ export const api = {
     run: (params?: { limit?: number; force?: boolean }) =>
       fetch('/api/geocode/run?' + new URLSearchParams(params as any ?? {}).toString(), { method: 'POST' })
         .then(r => { if (!r.ok) throw new Error(`${r.status}`); return r.json() as Promise<{ task_id: string; status: string }>; }),
-    countries: () => get<Array<{ country_code: string; state: string; photo_count: number }>>('/api/geocode/countries'),
   },
   dedup: {
     stats: () => get<{ hashed: number; unhashed: number; total: number; duplicate_groups: number; wasted_bytes: number }>('/api/dedup/stats'),
@@ -798,24 +806,6 @@ export const api = {
         return r.json() as Promise<{ task_id: string; status: string }>;
       }),
   },
-  savedSearches: {
-    list: (params?: { pinned_only?: boolean }) => get<SavedSearchOut[]>('/api/saved-searches', params),
-    create: (body: { name: string; description?: string; filters: Record<string, unknown>; sort?: string; pin_to_sidebar?: boolean }) =>
-      fetch('/api/saved-searches', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(r => {
-        if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-        return r.json() as Promise<SavedSearchOut>;
-      }),
-    update: (id: number, body: Partial<{ name: string; description: string; filters: Record<string, unknown>; sort: string; pin_to_sidebar: boolean }>) =>
-      fetch(`/api/saved-searches/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(r => {
-        if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-        return r.json() as Promise<SavedSearchOut>;
-      }),
-    delete: (id: number) => fetch(`/api/saved-searches/${id}`, { method: 'DELETE' }).then(r => {
-      if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-    }),
-    photos: (id: number, params?: { page?: number; page_size?: number; cursor?: string }) =>
-      get<PhotoPage>(`/api/saved-searches/${id}/photos`, params),
-  },
   stacks: {
     list: (params?: { album_path?: string; limit?: number; offset?: number }) =>
       get<{ items: StackSummary[]; total: number }>('/api/stacks', params),
@@ -830,12 +820,6 @@ export const api = {
     syncTags: (stackId: number) =>
       fetch(`/api/stacks/${stackId}/sync-tags`, { method: 'POST' })
         .then(r => { if (!r.ok) throw new Error(`${r.status}`); return r.json() as Promise<{ synced: number; errors: number; members: number }>; }),
-    setCover: (stackId: number, photoId: number) =>
-      fetch(`/api/stacks/${stackId}/set-cover`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ photo_id: photoId }),
-      }).then(r => { if (!r.ok) throw new Error(`${r.status}`); return r.json(); }),
   },
 };
 

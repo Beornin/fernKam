@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { onMount } from 'svelte';
 	import { api, type TagOut } from '$lib/api';
-	import { Search, X, Bookmark } from '@lucide/svelte';
+	import { Search, X } from '@lucide/svelte';
 	import { buildFilterUrl } from '$lib/shellFilters';
 	import { COLOR_LABELS } from '$lib/colorLabels';
 
@@ -118,30 +118,6 @@
 	const selectCls = 'w-full text-xs bg-zinc-800 border border-zinc-700 rounded px-2 py-1.5 text-zinc-300 focus:outline-none focus:ring-1 focus:ring-amber-500';
 	const inputCls = 'w-full text-xs bg-zinc-800 border border-zinc-700 rounded px-2 py-1.5 text-zinc-300 placeholder:text-zinc-600 focus:outline-none focus:ring-1 focus:ring-amber-500';
 	const labelCls = 'text-[10px] text-zinc-500 uppercase tracking-wider block mb-1';
-
-	// ── save search ───────────────────────────────────────────────────────────
-	let showSaveModal = $state(false);
-	let saveSearchName = $state('');
-	let savingSearch = $state(false);
-	let saveError = $state('');
-
-	async function saveSearch() {
-		if (!saveSearchName.trim()) { saveError = 'Name required'; return; }
-		savingSearch = true; saveError = '';
-		try {
-			await api.savedSearches.create({
-				name: saveSearchName.trim(),
-				filters: buildFilters() as Record<string, unknown>,
-				sort: $page.url.searchParams.get('sort') ?? 'taken_at_desc',
-			});
-			showSaveModal = false; saveSearchName = '';
-			goto('/smart-albums');
-		} catch (e: any) {
-			saveError = e.message ?? 'Save failed';
-		} finally {
-			savingSearch = false;
-		}
-	}
 </script>
 
 <div class="px-3 py-2 border-b border-zinc-800 shrink-0 flex items-center gap-2">
@@ -313,39 +289,5 @@
 			class="w-full py-2 text-xs rounded bg-amber-600 hover:bg-amber-500 text-white font-medium transition-colors flex items-center justify-center gap-1.5">
 			<Search size={12} /> Search
 		</button>
-
-		{#if hasActiveFilters}
-			<button type="button" onclick={() => { saveSearchName = ''; showSaveModal = true; }}
-				class="w-full py-1.5 text-xs rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 transition-colors flex items-center justify-center gap-1.5">
-				<Bookmark size={12} /> Save as Smart Album
-			</button>
-		{/if}
 	</div>
 </form>
-
-{#if showSaveModal}
-	<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60" role="presentation"
-		onclick={() => showSaveModal = false} onkeydown={(e) => { if (e.key === 'Escape') showSaveModal = false; }}>
-		<div class="bg-zinc-900 border border-zinc-700 rounded-lg shadow-xl w-80 p-5" role="dialog" aria-modal="true" aria-label="Save as Smart Album" tabindex="-1"
-			onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
-			<h3 class="text-sm font-semibold text-zinc-200 mb-4 flex items-center gap-2">
-				<Bookmark size={14} class="text-amber-400" /> Save as Smart Album
-			</h3>
-			<input type="text" placeholder="Album name…"
-				bind:value={saveSearchName}
-				onkeydown={(e) => { if (e.key === 'Enter') saveSearch(); if (e.key === 'Escape') showSaveModal = false; }}
-				class="w-full bg-zinc-800 border border-zinc-700 rounded px-3 py-2 text-sm text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:ring-1 focus:ring-amber-500 mb-3" />
-			{#if saveError}
-				<p class="text-xs text-red-400 mb-3">{saveError}</p>
-			{/if}
-			<div class="flex gap-2 justify-end">
-				<button onclick={() => showSaveModal = false}
-					class="px-3 py-1.5 text-xs rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-400">Cancel</button>
-				<button onclick={saveSearch} disabled={savingSearch}
-					class="px-3 py-1.5 text-xs rounded bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50 flex items-center gap-1.5">
-					<Bookmark size={11} /> {savingSearch ? 'Saving…' : 'Save'}
-				</button>
-			</div>
-		</div>
-	</div>
-{/if}

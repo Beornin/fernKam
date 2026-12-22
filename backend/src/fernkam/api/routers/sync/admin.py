@@ -80,7 +80,7 @@ async def sync_status(db: DB) -> dict:
 @router.post("/backfill-thumbnails")
 async def backfill_thumbnails(db: DB, album_path: str = Query(""), redo: bool = Query(False)) -> dict:
     """Generate thumbnails for every photo that doesn't have them yet; with redo,
-    delete and remake them all. album_path: that folder and the folders in it.
+    remake them all (each original is read once for all four sizes). album_path: that folder and the folders in it.
 
     Runs as a cancellable background task over the full backlog. Progress via /sync/tasks.
     """
@@ -104,48 +104,46 @@ async def backfill_thumbnails(db: DB, album_path: str = Query(""), redo: bool = 
 
     async def run_backfill() -> None:
         import time as _time
-        from fernkam.db.session import async_session_factory
-        from fernkam.thumbnails import (delete_thumbnails_from_disk, generate_thumbnail_bytes,
-                                        photo_disk_path, write_thumbnail_to_disk)
+        from fernkam import indexing
+        from fernkam.thumbnails import generate_thumbnails, photo_disk_path, write_thumbnail_to_disk
 
         t_start = _time.time()
         total = len(rows)
         ok = errors = 0
-        loop = asyncio.get_event_loop()
-        BATCH = 50
+        loop = asyncio.get_running_loop()
 
-        async with async_session_factory() as bdb:
-            for batch_start in range(0, total, BATCH):
-                task = await task_manager.get_task(task_id)
-                if task and task.status == "cancelled":
-                    break
-                if redo:   # every size goes, so none is left from the old picture
-                    await loop.run_in_executor(None, delete_thumbnails_from_disk,
-                                               [r.id for r in rows[batch_start: batch_start + BATCH]])
-                for row in rows[batch_start: batch_start + BATCH]:
-                    src = photo_disk_path(row.album_path, row.filename)
-                    try:
-                        for size in ("sm", "md", "lg", "xl"):
-                            data = await loop.run_in_executor(None, generate_thumbnail_bytes, src, size)
-                            if data:
-                                await loop.run_in_executor(
-                                    None, write_thumbnail_to_disk, row.id, size, data
-                                )
-                        ok += 1
-                    except Exception as exc:
-                        logger.warning("backfill thumb error photo %d: %s", row.id, exc)
-                        errors += 1
-                await bdb.commit()
-                done = min(batch_start + BATCH, total)
-                elapsed = _time.time() - t_start
-                rate = done / elapsed if elapsed > 0 else 0
-                eta = int((total - done) / rate) if rate > 0 else 0
-                await task_manager.update_task(
-                    task_id,
-                    message=f"Backfilling thumbnails… {done:,}/{total:,} (✓ {ok} ✗ {errors} · ETA {fmt_eta(eta)})",
-                    progress={"done": done, "total": total, "ok": ok, "errors": errors},
-                )
+        def remake(photo_id: int, src) -> bool:
+            made = generate_thumbnails(src)
+            for size, data in made.items():
+                write_thumbnail_to_disk(photo_id, size, data)
+            if made and redo:   # the 1920 px size is made again from the new picture, when asked for
+                thumb_cache_path(photo_id, "xxl").unlink(missing_ok=True)
+            return bool(made)
 
+        async def one(row) -> None:
+            nonlocal ok, errors
+            try:
+                good = await loop.run_in_executor(
+                    indexing.POOL, remake, row.id, photo_disk_path(row.album_path, row.filename))
+            except Exception as exc:
+                logger.warning("backfill thumb error photo %d: %s", row.id, exc)
+                good = False
+            if good:
+                ok += 1
+            else:
+                errors += 1
+
+        async def tick(done: int) -> bool:
+            rate = done / max(_time.time() - t_start, 0.001)
+            await task_manager.update_task(
+                task_id,
+                message=f"Backfilling thumbnails… {done:,}/{total:,} (✓ {ok} ✗ {errors} · "
+                        f"{rate:.1f}/s · ETA {fmt_eta(int((total - done) / max(rate, 0.001)))})",
+                progress={"done": done, "total": total, "ok": ok, "errors": errors})
+            task = await task_manager.get_task(task_id)
+            return bool(task and task.status == "cancelled")
+
+        await indexing.run_all(rows, one, tick)
         t_total = _time.time() - t_start
         await task_manager.update_task(
             task_id, status="completed",

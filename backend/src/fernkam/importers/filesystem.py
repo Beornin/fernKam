@@ -14,6 +14,7 @@ import time
 from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from fernkam import indexing
 from fernkam.sql_util import in_ids
 from fernkam.config import get_settings
 from fernkam.db.models.photos import Face, Photo, PhotoTag, Tag
@@ -25,9 +26,6 @@ from fernkam.sync_merge import record_outside_change
 
 log = logging.getLogger(__name__)
 
-# Parallelism tuning — auto-scaled to CPU count, overridable by env vars.
-_CPUS = os.cpu_count() or 4
-THUMB_CONCURRENCY = int(os.getenv("FERNKAM_THUMB_CONCURRENCY", str(max(4, _CPUS))))
 BATCH_COMMIT_SIZE = 50      # photos committed per transaction
 # Tolerance when comparing a file's on-disk mtime against the mtime recorded at
 # its last sync. Filesystem timestamp granularity varies (NTFS 100ns, FAT 2s,
@@ -80,22 +78,12 @@ def _sha256_path(path: Path) -> Optional[str]:
     """Compute SHA-256 of a file; return None on error."""
     try:
         h = hashlib.sha256()
-        with path.open("rb") as fh:
+        with indexing.disk(path), path.open("rb") as fh:
             for chunk in iter(lambda: fh.read(65536), b""):
                 h.update(chunk)
         return h.hexdigest()
     except Exception:
         return None
-
-
-async def _read_meta_safe(sem: asyncio.Semaphore, file_path: Path) -> dict:
-    """Read file metadata with bounded concurrency; never raises."""
-    async with sem:
-        try:
-            return await read_file_metadata_async(file_path)
-        except Exception as exc:
-            log.warning("metadata read error %s: %s", file_path, exc)
-            return {}
 
 
 async def _gen_thumbs_for_photo(
@@ -105,27 +93,18 @@ async def _gen_thumbs_for_photo(
     media_type: str,
 ) -> tuple[int, dict[str, bytes]]:
     """Generate all thumbnail sizes for one photo using a thread executor."""
-    from fernkam.thumbnails import generate_thumbnail_bytes
+    from fernkam import indexing
+    from fernkam.thumbnails import generate_thumbnail_bytes, generate_thumbnails
+    loop = asyncio.get_event_loop()
     if media_type == "video":
-        loop = asyncio.get_event_loop()
         async with sem:
             # Only generate the "md" poster for the grid; larger sizes on demand
             data = await loop.run_in_executor(None, generate_thumbnail_bytes, file_path, "md")
         return photo_id, {"md": data} if data else {}
     if media_type != "image":
         return photo_id, {}
-    loop = asyncio.get_event_loop()
     async with sem:
-        results = await asyncio.gather(*[
-            loop.run_in_executor(None, generate_thumbnail_bytes, file_path, size)
-            for size in ("sm", "md", "lg", "xl")
-        ], return_exceptions=True)
-    size_bytes = {
-        sz: data
-        for sz, data in zip(("sm", "md", "lg", "xl"), results)
-        if isinstance(data, bytes) and data
-    }
-    return photo_id, size_bytes
+        return photo_id, await loop.run_in_executor(indexing.POOL, generate_thumbnails, file_path)
 
 
 def _stat_walk_batch(
@@ -334,7 +313,7 @@ async def scan_library(
         stats["unreadable_dirs"] = len(unreadable_dirs)
 
     # ── Phase 1b: moved / renamed files keep their row ─────────────────────
-    thumb_sem = asyncio.Semaphore(THUMB_CONCURRENCY)
+    thumb_sem = indexing.gate   # Maintenance › Indexing threads
 
     async def report_matching(done: int, total: int) -> None:
         if progress_callback:
@@ -498,7 +477,7 @@ async def scan_library(
         # the search embedding were computed from pixels that no longer exist.
         async def _refresh(photo_id: int, path: Path) -> str:
             async with thumb_sem:
-                return await loop.run_in_executor(None, refresh_thumbnail, photo_id, path)
+                return await loop.run_in_executor(indexing.POOL, refresh_thumbnail, photo_id, path)
 
         outcomes = await asyncio.gather(
             *[_refresh(pid, fp) for fp, _a, _f, _m, pid in batch], return_exceptions=True)

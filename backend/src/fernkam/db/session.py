@@ -43,15 +43,6 @@ def get_sync_engine():
     return _sync_engine
 
 
-AsyncSessionLocal = async_sessionmaker(
-    bind=None,
-    class_=AsyncSession,
-    expire_on_commit=False,
-)
-
-SyncSessionLocal = sessionmaker(autocommit=False, autoflush=False)
-
-
 def get_async_session_factory() -> async_sessionmaker[AsyncSession]:
     factory = async_sessionmaker(
         bind=get_async_engine(),

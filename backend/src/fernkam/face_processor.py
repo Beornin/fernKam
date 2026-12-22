@@ -13,7 +13,6 @@ import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Optional
 from uuid import UUID
 
 import numpy as np
@@ -65,7 +64,10 @@ def _get_app():
             f"[face] Loading InsightFace buffalo_l ({providers[0]}, det_size={det_size})...",
             flush=True,
         )
-        _app = FaceAnalysis(name="buffalo_l", providers=providers)
+        # Only the two models used: finding faces and their embeddings. The other three (age and
+        # sex, two landmark sets) were run for every photo and read by nothing. Same faces, boxes
+        # and embeddings; 25.9 -> 15.5 ms per photo on the GPU thread.
+        _app = FaceAnalysis(name="buffalo_l", providers=providers, allowed_modules=["detection", "recognition"])
         _app.prepare(ctx_id=0, det_size=(det_size, det_size))
         print(f"[face] InsightFace buffalo_l loaded ({providers[0]})", flush=True)
         logger.info("InsightFace buffalo_l model loaded providers=%s det=%d", providers, det_size)
@@ -82,27 +84,29 @@ def decode_image(image_path: Path | str):
     Runs in a regular thread pool — safe to parallelise across photos.
     """
     import cv2
+    from fernkam import indexing
 
     path = Path(image_path)
-    try:
-        img = cv2.imread(str(path))
-    except Exception:
-        img = None
-    if img is not None:
-        return img
+    with indexing.disk(path):   # one big file at a time off a hard drive
+        try:
+            img = cv2.imread(str(path))
+        except Exception:
+            img = None
+        if img is not None:
+            return img
 
-    try:
-        from PIL import Image, ImageOps
-        Image.MAX_IMAGE_PIXELS = None
-        pil_img = Image.open(path)
-        pil_img = ImageOps.exif_transpose(pil_img)
-        if pil_img.mode != "RGB":
-            pil_img = pil_img.convert("RGB")
-        img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
-        return img
-    except Exception:
-        logger.warning("Could not read image: %s", path)
-        return None
+        try:
+            from PIL import Image, ImageOps
+            Image.MAX_IMAGE_PIXELS = None
+            pil_img = Image.open(path)
+            pil_img = ImageOps.exif_transpose(pil_img)
+            if pil_img.mode != "RGB":
+                pil_img = pil_img.convert("RGB")
+            img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+            return img
+        except Exception:
+            logger.warning("Could not read image: %s", path)
+            return None
 
 
 def laplacian_variance(crop_bgr) -> float:
@@ -304,39 +308,6 @@ async def find_similar_pg(
             continue
         out.append({"face_id": face_id, "person_tag_id": person_tag_id, "score": s})
     return out
-
-
-# ─────────────────────────── similarity ──────────────────────────────────────
-
-def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
-    """Cosine similarity between two unit-normed embeddings."""
-    return float(np.dot(a, b))
-
-
-def find_similar_numpy(
-    query: np.ndarray,
-    face_rows: list[tuple[UUID, bytes, Optional[int]]],
-    k: int = 10,
-    min_score: float = 0.30,
-) -> list[dict]:
-    """Compute cosine similarity against a list of (face_id, embedding_bytes, person_tag_id).
-
-    Returns top-k matches as [{face_id, person_tag_id, score}] sorted desc.
-    """
-    results = []
-    for face_id, emb_bytes, ptid in face_rows:
-        if not emb_bytes:
-            continue
-        try:
-            emb = bytes_to_embedding(emb_bytes)
-        except ValueError:
-            continue
-        score = cosine_similarity(query, emb)
-        if score >= min_score:
-            results.append({"face_id": face_id, "person_tag_id": ptid, "score": score})
-
-    results.sort(key=lambda r: r["score"], reverse=True)
-    return results[:k]
 
 
 # ─────────────────────────── clustering ──────────────────────────────────────

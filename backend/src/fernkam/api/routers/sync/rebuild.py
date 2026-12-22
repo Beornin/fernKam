@@ -8,6 +8,7 @@ import asyncio
 from fastapi import APIRouter, Body, HTTPException
 from sqlalchemy import func, select
 
+from fernkam import indexing
 from fernkam.background import spawn
 from fernkam.api.deps import DB
 from fernkam.db.models.photos import Photo
@@ -33,7 +34,7 @@ STEPS = {
 }
 
 
-async def _start(step: str, db, folder: str) -> tuple[str | None, str]:
+async def _start(step: str, db, folder: str, redo_faces: bool = False) -> tuple[str | None, str]:
     """Start one step's job: (its task id, or None when it had nothing to do or ran here; message)."""
     from . import admin, library, metadata
 
@@ -49,8 +50,8 @@ async def _start(step: str, db, folder: str) -> tuple[str | None, str]:
     elif step == "vectors":
         from fernkam.api.routers.semantic import embed_photos
         r = await embed_photos(db, album_path=folder or None, redo=True)
-    elif step == "faces":
-        r = await library.scan_faces(db, library.ScanFacesRequest(album_path=folder or None, redo=True))
+    elif step == "faces":   # photos not scanned yet; a second look at the scanned ones finds next to nothing
+        r = await library.scan_faces(db, library.ScanFacesRequest(album_path=folder or None, redo=redo_faces))
     elif step == "crops":
         r = await admin.backfill_crops(db, album_path=folder, redo=True)
     elif step == "matching":
@@ -74,8 +75,21 @@ async def _start(step: str, db, folder: str) -> tuple[str | None, str]:
     return r.get("task_id"), r.get("message", "")
 
 
+@router.get("/indexing-threads")
+async def get_indexing_threads() -> dict:
+    """How many photos indexing works on at once, and the most this computer has threads for."""
+    return {"threads": indexing.limit(), "max": indexing.CPUS}
+
+
+@router.post("/indexing-threads")
+async def set_indexing_threads(db: DB, threads: int = Body(..., embed=True, ge=1)) -> dict:
+    """Saved, and applied at once to every job running."""
+    return {"threads": await indexing.save(db, threads), "max": indexing.CPUS}
+
+
 @router.post("/rebuild")
-async def rebuild(db: DB, steps: list[str] = Body(...), album_path: str = Body("")) -> dict:
+async def rebuild(db: DB, steps: list[str] = Body(...), album_path: str = Body(""),
+                  redo_faces: bool = Body(False)) -> dict:
     from fernkam.task_manager import task_manager
 
     todo = [s for s in STEPS if s in steps]
@@ -102,7 +116,7 @@ async def rebuild(db: DB, steps: list[str] = Body(...), album_path: str = Body("
                     task_id, message=f"Rebuild of {where}: {i} of {len(todo)}, {STEPS[step]}…",
                     progress={"done": i - 1, "total": len(todo)})
                 async with async_session_factory() as sdb:
-                    sub, msg = await _start(step, sdb, folder)
+                    sub, msg = await _start(step, sdb, folder, redo_faces)
                 while sub:   # wait for the job, handing a Cancel on to it
                     await asyncio.sleep(2)
                     if (t := await task_manager.get_task(task_id)) and t.status == "cancelled":

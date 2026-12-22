@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Latin from '$lib/components/Latin.svelte';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page as pageStore } from '$app/state';
@@ -195,7 +196,7 @@
 			const id = selectedId, t = tab;
 			for (let i = 0; i < 600 && selectedId === id && tab === t; i++) {
 				await new Promise(res => setTimeout(res, 3000));
-				const task = (await api.sync.tasks()).tasks.find(x => x.id === r.task_id);
+				const task = await api.sync.task(r.task_id);
 				await loadPhotosKeepMarks();
 				if (!task || task.status !== 'running') { result = task?.message ?? result; break; }
 			}
@@ -348,7 +349,7 @@
 				{#each tagMatches as t, j (t.id)}
 					<button onclick={() => retag(t)}
 						class="w-full text-left px-2 py-1 text-xs rounded {j === 0 ? 'bg-emerald-500/10 text-emerald-200' : 'text-zinc-300 hover:bg-zinc-800'}">
-						{t.name}<span class="text-zinc-500"> · {pretty(t.path)}</span>
+						<Latin name={t.name} /><span class="text-zinc-500"> · {pretty(t.path)}</span>
 					</button>
 				{:else}
 					<p class="px-2 py-2 text-xs text-zinc-500">No tag matches.</p>
@@ -392,7 +393,7 @@
 		<div class="shrink-0 px-5 py-2 text-xs text-amber-300 bg-amber-950/30 border-b border-amber-900/40 flex items-center gap-2">
 			<AlertTriangle size={12} />
 			Only {summary.embedded.toLocaleString()} of {summary.photos.toLocaleString()} photos are in the search index. Suggestions can only come from indexed photos.
-			<a href="/discover" class="underline hover:text-amber-200">Build the index on Discover</a>
+			<a href="/discover" class="underline hover:text-amber-200">Build the index on Picture search</a>
 		</div>
 	{/if}
 
@@ -416,7 +417,7 @@
 						class="w-full text-left px-3 py-1.5 transition-colors {selectedId === t.id ? 'bg-emerald-600/20' : 'hover:bg-zinc-800'}">
 						<div class="flex items-center gap-1.5">
 							<span class="flex-1 min-w-0">
-								<span class="block text-sm truncate {selectedId === t.id ? 'text-emerald-300' : t.unverified + t.approved + t.suggested + t.rejected ? 'text-zinc-200' : 'text-zinc-500'}">{t.name}</span>
+								<span class="block text-sm truncate {selectedId === t.id ? 'text-emerald-300' : t.unverified + t.approved + t.suggested + t.rejected ? 'text-zinc-200' : 'text-zinc-500'}"><Latin name={t.name} /></span>
 								{#if parentOf(t.path)}<span class="block text-[10px] text-zinc-500 truncate">{parentOf(t.path)}</span>{/if}
 							</span>
 							{#if t.learning}<span title="Learning from your reviews"><Brain size={11} class="text-emerald-500 shrink-0" /></span>{/if}
@@ -446,7 +447,7 @@
 			{:else}
 				<div class="p-5 pb-24">
 					<div class="flex items-center gap-3 flex-wrap mb-3">
-						<h2 class="text-sm font-semibold text-zinc-100">{pretty(detail.path)}</h2>
+						<h2 class="text-sm font-semibold text-zinc-100">{#if parentOf(detail.path)}{parentOf(detail.path) + ' › '}{/if}<Latin name={detail.name} /></h2>
 						<div class="flex items-center rounded-lg bg-zinc-800 p-0.5 text-xs">
 							{#each [['unverified', 'To verify'], ['suggested', 'Suggestions'], ['approved', 'Approved'], ['rejected', 'Rejected']] as [key, label]}
 								<button onclick={() => selectTab(key as TagReviewState)}

@@ -47,7 +47,7 @@
 		started = { ...started, [key]: fallback };
 		while (taskId && open) {
 			await new Promise(r => setTimeout(r, 1500));
-			const t = (await api.sync.tasks().catch(() => null))?.tasks.find(x => x.id === taskId);
+			const t = await api.sync.task(taskId).catch(() => null);
 			if (!t) return;
 			started = { ...started, [key]: t.message };
 			if (t.status !== 'running' && t.status !== 'pending') return;
@@ -160,7 +160,7 @@
 							<p class="mt-1 text-emerald-400">{started[m.key]}</p>
 						{/if}
 						{#if m.source === 'builtin'}
-							{#if !m.installed}<p class="mt-1 text-zinc-500">Index it on <a href="/discover" class="underline">Discover</a>.</p>
+							{#if !m.installed}<p class="mt-1 text-zinc-500">Index it on <a href="/discover" class="underline">Picture search</a>.</p>
 							{:else if m.indexed < (info?.photos ?? 0)}
 								<button onclick={() => install(m)} class="mt-2 px-2 py-1 rounded bg-zinc-700 hover:bg-zinc-600 text-zinc-100 flex items-center gap-1">
 									<RefreshCw size={11} /> {restLabel(m)}

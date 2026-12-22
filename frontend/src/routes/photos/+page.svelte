@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, tick, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { ask, notify } from '$lib/dialog.svelte';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
@@ -16,7 +17,9 @@
 	import PeopleTab from '$lib/components/sidebar/PeopleTab.svelte';
 	import LabelsTab from '$lib/components/sidebar/LabelsTab.svelte';
 	import MapView from '$lib/components/MapView.svelte';
-	import { ChevronLeft, ChevronRight, SlidersHorizontal, PanelLeftClose, PanelLeftOpen, PanelRightOpen, PanelRightClose, Clapperboard, Trash2, X, ZoomIn, ZoomOut, Maximize2, Map as MapIcon, Star, Loader } from '@lucide/svelte';
+	import { ChevronLeft, ChevronRight, ChevronDown, PanelLeftClose, PanelLeftOpen, PanelRightOpen, PanelRightClose, Clapperboard, Trash2, X, ZoomIn, ZoomOut, Maximize2, Map as MapIcon, Star, Loader, FolderOpen, Tag, Search, CalendarDays, Users, SlidersHorizontal } from '@lucide/svelte';
+	import ThumbSlider from '$lib/components/ThumbSlider.svelte';
+	import Latin from '$lib/components/Latin.svelte';
 	import RightPanel from '$lib/components/RightPanel.svelte';
 	import { statusCountStore, libraryVersionStore, thumbVersion, photosChanged, hiddenTypesStore, FILE_TYPES } from '$lib/stores';
 	import { createLightboxNav } from '$lib/lightboxNav.svelte';
@@ -32,13 +35,13 @@
 	let activeTab = $derived<ShellTab>(inferTab($page.url.searchParams));
 	const PAGE_SIZE = 500;   // photos per request as the grid scrolls (no page buttons)
 
-	const TABS: Array<{ key: ShellTab; label: string }> = [
-		{ key: 'albums', label: 'Albums' },
-		{ key: 'tags', label: 'Tags' },
-		{ key: 'timeline', label: 'Timeline' },
-		{ key: 'search', label: 'Search' },
-		{ key: 'people', label: 'People' },
-		{ key: 'labels', label: 'Labels' },
+	const TABS: Array<{ key: ShellTab; label: string; icon: typeof Tag }> = [
+		{ key: 'albums', label: 'Albums', icon: FolderOpen },
+		{ key: 'tags', label: 'Tags', icon: Tag },
+		{ key: 'search', label: 'Search', icon: Search },
+		{ key: 'timeline', label: 'Timeline', icon: CalendarDays },
+		{ key: 'people', label: 'People', icon: Users },
+		{ key: 'labels', label: 'Labels', icon: Star },
 	];
 
 	// Map replaces the center grid entirely (its own layout, no album/tag filters) —
@@ -59,7 +62,9 @@
 	let selectedIds = $state<Set<number>>(new Set());
 	let batchDetecting = $state(false);
 	let batchResult = $state<string | null>(null);
-	let treeOpen = $state(true);
+	let filterOpen = $state(false);
+	// Below about 1100 px wide the sidebar starts folded (fernKam's smallest window is 900).
+	let treeOpen = $state(window.innerWidth >= 1100);
 	let rightPanelOpen = $state(false);
 	let rightPanelPhotoId = $state<number | null>(null);
 	// The right panel follows the photo you click (one selected); ticking more keeps the last one shown.
@@ -385,8 +390,14 @@
 	let cullInfo = $state.raw<CullPhoto | null>(null);   // replaced whole, never mutated
 	let cullInfoLoading = $state(false);
 	const cullCache = new Map<number, CullPhoto>();
+	// Photos marked To do, for the filmstrip's dot. Kept apart from cullCache, which every tag change empties.
+	const todoIds = new SvelteSet<number>();
+	function markTodo(ids: number[], on: boolean) { for (const id of ids) { if (on) todoIds.add(id); else todoIds.delete(id); } }
 	let cullScope = $state<'photo' | 'burst' | 'kept'>('photo');
-	let cullLast = $state<{ id: number; name: string } | null>(null);
+	// The species you picked lately, newest first (kept between culls); the first is key A.
+	let cullRecent = $state<{ id: number; name: string }[]>(
+		(() => { try { return JSON.parse(localStorage.getItem('fernkam-cull-recent') ?? '[]'); } catch { return []; } })());
+	let showKeys = $state(false);   // the key legend, behind the ? button
 	let cullSearchEl = $state<HTMLInputElement | undefined>(undefined);
 	let cullPanel = $state(true);
 	let cullFiling = $state(false);
@@ -406,6 +417,7 @@
 		try {
 			const r = await api.cull.photo(id);
 			cullCache.set(id, r);
+			markTodo([id], r.todo);
 			if (reviewCurId === id) cullInfo = r;
 		} catch { /* the panel just shows nothing for this photo */ }
 		finally { cullInfoLoading = false; }
@@ -431,7 +443,8 @@
 			&& !(await ask(`Tag all ${ids.length} kept photos here as ${tag.name}?`, 'default'))) return;
 		try {
 			forget((await api.cull.tag({ photo_ids: ids, tag_id: tag.id, on: true })).photos);
-			cullLast = tag;
+			cullRecent = [tag, ...cullRecent.filter(r => r.id !== tag.id)].slice(0, 6);
+			localStorage.setItem('fernkam-cull-recent', JSON.stringify(cullRecent));
 			flashGridMsg(`${tag.name} — ${ids.length} photo${ids.length === 1 ? '' : 's'}`);
 			const cur = reviewCurId;
 			if (cur !== undefined) await loadCullInfo(cur);
@@ -457,7 +470,8 @@
 		if (!cur) return;
 		const on = !(cullInfo?.todo ?? false);
 		try {
-			forget((await api.cull.tag({ photo_ids: [cur.id], on })).photos);
+			const done = (await api.cull.tag({ photo_ids: [cur.id], on })).photos;   // the photo and the other versions of its shot
+			forget(done); markTodo(done, on);
 			if (cullInfo && reviewCurId === cur.id) { cullInfo = { ...cullInfo, todo: on }; cullCache.set(cur.id, cullInfo); }
 			flashGridMsg(on ? 'To do — come back to it' : 'To do cleared');
 		} catch (e) {
@@ -546,8 +560,10 @@
 			else if (e.key === 'b' || e.key === 'B') { e.preventDefault(); reviewKeepBest(); }
 			else if (e.key === 't' || e.key === 'T') { e.preventDefault(); cullToggleTodo(); }
 			else if (e.key === 's' || e.key === 'S') { e.preventDefault(); cullPanel = true; tick().then(() => cullSearchEl?.focus()); }
-			else if ((e.key === 'a' || e.key === 'A') && cullLast) { e.preventDefault(); cullApplySpecies(cullLast); }
+			else if ((e.key === 'a' || e.key === 'A') && cullRecent[0]) { e.preventDefault(); cullApplySpecies(cullRecent[0]); }
 			else if (e.key === 'e' || e.key === 'E') { e.preventDefault(); openInEditor(reviewPhotos[reviewIdx].id); }
+			else if (e.key === 'Enter' && t?.tagName !== 'BUTTON' && cullInfo?.suggestions[0] && !reviewLoading) { e.preventDefault(); cullApplySpecies(cullInfo.suggestions[0]); }
+			else if (e.key === '?') { e.preventDefault(); showKeys = !showKeys; }
 		}
 	}
 
@@ -663,7 +679,8 @@
 		if (!m) return;
 		const ids = selectedIds.size ? [...selectedIds] : [m.photo.id];
 		try {
-			forget((await api.cull.tag({ photo_ids: ids, on })).photos);
+			const done = (await api.cull.tag({ photo_ids: ids, on })).photos;
+			forget(done); markTodo(done, on);
 			flashGridMsg(`${on ? 'To do' : 'To do cleared'} — ${ids.length} photo${ids.length === 1 ? '' : 's'}`);
 		} catch (e) {
 			notify(`Could not set To do: ${e instanceof Error ? e.message : e}`);
@@ -782,7 +799,7 @@
 	async function waitForTask(taskId: string): Promise<{ status: string; message: string }> {
 		for (;;) {
 			await new Promise(r => setTimeout(r, 800));
-			const t = (await api.sync.tasks()).tasks.find((x: { id: string }) => x.id === taskId);
+			const t = await api.sync.task(taskId);
 			if (t && t.status !== 'running') return t;
 		}
 	}
@@ -997,12 +1014,21 @@
 			style="width:{sidebarW}px"
 			class="relative shrink-0 border-r border-zinc-800 bg-zinc-900 flex flex-col overflow-hidden"
 		>
-			<div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800 shrink-0">
-				<span class="text-xs font-semibold text-zinc-400 uppercase tracking-wider">{TABS.find(t => t.key === activeTab)?.label}</span>
-				<button onclick={() => treeOpen = false} class="text-zinc-600 hover:text-zinc-300 transition-colors" title="Hide panel">
+			<!-- The six tabs of the Library, one click each (they used to be six icons in the rail) -->
+			<div class="flex items-center gap-0.5 px-1.5 py-1.5 border-b border-zinc-800 shrink-0">
+				{#each TABS as tab (tab.key)}
+					{@const Icon = tab.icon}
+					<a href="/photos?tab={tab.key}" title={tab.label} aria-label={tab.label}
+						class="flex-1 min-w-0 h-7 flex items-center justify-center rounded-md transition-colors
+							{activeTab === tab.key ? 'bg-amber-500/20 text-amber-400' : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800'}">
+						<Icon size={15} />
+					</a>
+				{/each}
+				<button onclick={() => treeOpen = false} class="ml-1 p-1 shrink-0 text-zinc-500 hover:text-zinc-200 transition-colors" title="Hide panel">
 					<PanelLeftClose size={14} />
 				</button>
 			</div>
+			<div class="px-3 pt-2 pb-1 text-xs font-semibold text-zinc-300 shrink-0">{TABS.find(t => t.key === activeTab)?.label}</div>
 			{#if activeTab === 'albums'}
 				<AlbumsTab />
 			{:else if activeTab === 'tags'}
@@ -1040,103 +1066,119 @@
 	<div class="flex flex-1 overflow-hidden">
 	<!-- Center column -->
 	<div class="flex flex-col flex-1 overflow-hidden">
-		<!-- Header / breadcrumb -->
-		<div class="flex items-center gap-2 px-3 py-2 border-b border-zinc-800 bg-zinc-900/50 shrink-0">
+		<!-- Toolbar: where you are on the left, how you look at it on the right -->
+		<div class="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 border-b border-zinc-800 bg-zinc-900/50 shrink-0">
 			{#if !treeOpen}
-				<button onclick={() => treeOpen = true} class="text-zinc-600 hover:text-zinc-300 transition-colors mr-1" title="Show sidebar">
+				<button onclick={() => treeOpen = true} class="text-zinc-500 hover:text-zinc-200 transition-colors mr-1" title="Show sidebar">
 					<PanelLeftOpen size={14} />
 				</button>
 			{/if}
-			<!-- Breadcrumb (Albums tab) -->
+			<!-- Breadcrumb (Albums tab). It clips instead of printing over the count when the window is narrow. -->
 			{#if activeTab === 'albums'}
-				<div class="flex items-center gap-1 text-xs text-zinc-400 flex-1 min-w-0">
-					<button class="hover:text-zinc-200 transition-colors shrink-0" onclick={() => selectAlbumFromBreadcrumb('')}>Albums</button>
+				<div class="flex items-center gap-1 text-xs text-zinc-300 flex-1 min-w-[7rem] overflow-hidden">
+					<button class="hover:text-zinc-100 transition-colors shrink-0" onclick={() => selectAlbumFromBreadcrumb('')}>Albums</button>
 					{#each breadcrumbParts(albumPath) as crumb, i}
-						<span class="text-zinc-700 shrink-0">/</span>
+						<span class="text-zinc-600 shrink-0">/</span>
 						<button
-							class="hover:text-zinc-200 transition-colors truncate {i === breadcrumbParts(albumPath).length - 1 ? 'text-amber-400' : ''}"
+							class="hover:text-zinc-100 transition-colors truncate {i === breadcrumbParts(albumPath).length - 1 ? 'text-amber-400' : ''}"
 							onclick={() => selectAlbumFromBreadcrumb(crumb.path)}
-						>{crumb.label}</button>
+						><Latin name={crumb.label} /></button>
 					{/each}
 				</div>
 			{:else}
 				<div class="flex-1"></div>
 			{/if}
-			<span class="text-xs text-zinc-600 shrink-0">{total.toLocaleString()} items</span>
+			<span class="text-xs text-zinc-400 shrink-0">{mapMode ? $statusCountStore : `${total.toLocaleString()} items`}</span>
+
+			{#if selectedIds.size > 0}
+				<button
+					onclick={runBatchDetect}
+					disabled={batchDetecting}
+					class="text-xs px-2 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50 transition-colors"
+				>
+					{batchDetecting ? 'Detecting...' : `Detect (${selectedIds.size})`}
+				</button>
+				<button
+					onclick={() => selectedIds = new Set()}
+					class="text-xs px-2 py-1 rounded bg-zinc-700 text-zinc-300 hover:bg-zinc-600 transition-colors"
+				>Clear</button>
+			{/if}
+			{#if batchResult}
+				<span class="text-xs text-zinc-400 max-w-[200px] truncate">{batchResult}</span>
+			{/if}
+
+			<!-- Grid | Map -->
+			<div class="flex rounded overflow-hidden border border-zinc-700 text-xs shrink-0" title="Browse as a grid, or by location">
+				<button onclick={() => mapMode && toggleMapMode()}
+					class="px-2 py-1 transition-colors {!mapMode ? 'bg-zinc-700 text-zinc-100' : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700'}">Grid</button>
+				<button onclick={() => !mapMode && toggleMapMode()}
+					class="px-2 py-1 flex items-center gap-1 transition-colors {mapMode ? 'bg-zinc-700 text-zinc-100' : 'bg-zinc-800 text-zinc-400 hover:bg-zinc-700'}"><MapIcon size={12} /> Map</button>
+			</div>
+
+			<!-- Sort -->
+			<select
+				class="text-xs bg-zinc-800 text-zinc-300 border border-zinc-700 rounded px-2 py-1 shrink-0"
+				aria-label="Sort"
+				value={sort}
+				onchange={(e) => setParam('sort', e.currentTarget.value)}
+			>
+				<option value="taken_at_desc">Newest first</option>
+				<option value="taken_at_asc">Oldest first</option>
+				<option value="rating_desc">Highest rated</option>
+				<option value="filename_asc">Filename A–Z</option>
+				<option value="size_desc">Largest first</option>
+				<option value="imported_at_desc">Recently imported</option>
+			</select>
+
+			<!-- Filter: the file types to show (untick RAW to see only the finished pictures); kept across albums.
+			     A chip says so whenever something is hidden. -->
+			<div class="relative shrink-0" data-filter-menu>
+				<button onclick={() => filterOpen = !filterOpen}
+					class="text-xs px-2 py-1 rounded border border-zinc-700 flex items-center gap-1 transition-colors {filterOpen ? 'bg-zinc-700 text-zinc-100' : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'}">
+					<SlidersHorizontal size={12} /> Filter <ChevronDown size={11} />
+				</button>
+				{#if filterOpen}
+					<div class="absolute right-0 top-full mt-1 z-30 w-48 bg-zinc-900 border border-zinc-700 rounded-lg shadow-xl p-2">
+						<div class="px-1 pb-1 text-[11px] text-zinc-400">Show these file types</div>
+						{#each FILE_TYPES as t (t.id)}
+							<label class="flex items-center gap-2 px-1 py-1 text-xs text-zinc-300 cursor-pointer select-none rounded hover:bg-zinc-800" title={t.title}>
+								<input type="checkbox" class="accent-amber-500"
+									checked={!$hiddenTypesStore.includes(t.id)}
+									onchange={(e) => hiddenTypesStore.update(h => e.currentTarget.checked ? h.filter(x => x !== t.id) : [...h, t.id])} />
+								{t.label}
+							</label>
+						{/each}
+					</div>
+				{/if}
+			</div>
+			{#if $hiddenTypesStore.length}
+				<button onclick={() => hiddenTypesStore.set([])} title="Show every file type again"
+					class="text-[11px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 shrink-0 transition-colors">
+					{FILE_TYPES.filter(t => $hiddenTypesStore.includes(t.id)).map(t => t.label).join(', ')} hidden ×
+				</button>
+			{/if}
+
+			{#if !mapMode}<ThumbSlider />{/if}
 
 			<!-- Right panel toggle -->
 			<button
 				onclick={() => rightPanelOpen = !rightPanelOpen}
-				class="p-1 rounded text-zinc-600 hover:text-zinc-300 hover:bg-zinc-800 transition-colors shrink-0"
+				class="p-1 rounded text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 transition-colors shrink-0"
 				title="{rightPanelOpen ? 'Hide' : 'Show'} properties"
 			>
 				{#if rightPanelOpen}<PanelRightClose size={14} />{:else}<PanelRightOpen size={14} />{/if}
 			</button>
 
-			<!-- Cull mode button -->
+			<!-- Cull mode: the one coloured button -->
 			{#if !mapMode && activeTab === 'albums' && albumPath && photos.length > 0}
 				<button
 					onclick={enterReview}
-					class="text-xs px-2 py-1 rounded bg-violet-600 hover:bg-violet-500 text-white flex items-center gap-1 transition-colors shrink-0"
+					class="text-xs px-2.5 py-1 rounded bg-violet-600 hover:bg-violet-500 text-white flex items-center gap-1 transition-colors shrink-0"
 					title="Cull: trash, reject and rate, mark To do, tag the species, then file into species folders"
 				>
 					<Clapperboard size={12} /> Cull
 				</button>
 			{/if}
-
-			<!-- Map toggle -->
-			<button
-				onclick={toggleMapMode}
-				class="text-xs px-2 py-1 rounded flex items-center gap-1 transition-colors shrink-0
-					{mapMode ? 'bg-amber-600 hover:bg-amber-500 text-white' : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300'}"
-				title="{mapMode ? 'Back to grid' : 'Browse by location'}"
-			>
-				<MapIcon size={12} /> Map
-			</button>
-
-			<!-- Toolbar right -->
-			<div class="flex items-center gap-2 shrink-0">
-				{#if selectedIds.size > 0}
-					<button
-						onclick={runBatchDetect}
-						disabled={batchDetecting}
-						class="text-xs px-2 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50 transition-colors"
-					>
-						{batchDetecting ? 'Detecting...' : `Detect (${selectedIds.size})`}
-					</button>
-					<button
-						onclick={() => selectedIds = new Set()}
-						class="text-xs px-2 py-1 rounded bg-zinc-700 text-zinc-300 hover:bg-zinc-600 transition-colors"
-					>Clear</button>
-				{/if}
-				{#if batchResult}
-					<span class="text-xs text-zinc-400 max-w-[200px] truncate">{batchResult}</span>
-				{/if}
-				<SlidersHorizontal size={13} class="text-zinc-500" />
-				<select
-					class="text-xs bg-zinc-800 text-zinc-300 border border-zinc-700 rounded px-2 py-1"
-					value={sort}
-					onchange={(e) => setParam('sort', e.currentTarget.value)}
-				>
-					<option value="taken_at_desc">Newest first</option>
-					<option value="taken_at_asc">Oldest first</option>
-					<option value="rating_desc">Highest rated</option>
-					<option value="filename_asc">Filename A–Z</option>
-					<option value="size_desc">Largest first</option>
-					<option value="imported_at_desc">Recently imported</option>
-				</select>
-				<!-- Show these file types (untick RAW to see only the finished pictures); kept across albums -->
-				<div class="flex items-center gap-2 text-xs text-zinc-400" title="File types to show">
-					{#each FILE_TYPES as t (t.id)}
-						<label class="flex items-center gap-1 cursor-pointer select-none hover:text-zinc-200" title={t.title}>
-							<input type="checkbox" class="accent-amber-500"
-								checked={!$hiddenTypesStore.includes(t.id)}
-								onchange={(e) => hiddenTypesStore.update(h => e.currentTarget.checked ? h.filter(x => x !== t.id) : [...h, t.id])} />
-							{t.label}
-						</label>
-					{/each}
-				</div>
-			</div>
 		</div>
 
 		{#if mapMode}
@@ -1182,7 +1224,8 @@
 	/>
 {/if}
 
-<svelte:window onkeydown={(e) => { onReviewKey(e); onGridKey(e); }} />
+<svelte:window onkeydown={(e) => { onReviewKey(e); onGridKey(e); }}
+	onclick={(e) => { if (filterOpen && !(e.target as HTMLElement).closest('[data-filter-menu]')) filterOpen = false; }} />
 
 <!-- ── Review Mode Overlay ── -->
 {#if reviewMode}
@@ -1235,7 +1278,7 @@
 
 			{#if cullInfo?.species.length}
 				<span class="text-xs text-emerald-300 truncate max-w-[22rem]" title="Species tags on this shot">
-					{cullInfo.species.map(s => s.name).join(' · ')}
+					{#each cullInfo.species as s, i (s.id)}{#if i} · {/if}<Latin name={s.name} />{/each}
 				</span>
 			{/if}
 
@@ -1276,6 +1319,12 @@
 				title="Show or hide the species picker"
 			>species</button>
 			<button
+				onclick={() => showKeys = !showKeys}
+				class="w-6 h-6 text-xs rounded transition-colors {showKeys ? 'bg-violet-600/40 text-violet-200' : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800'}"
+				title="Keys (?)"
+				aria-label="Show the keys"
+			>?</button>
+			<button
 				onclick={exitReview}
 				class="p-1.5 rounded hover:bg-zinc-700 text-zinc-400 hover:text-white transition-colors"
 				title="Exit cull (Esc)"
@@ -1287,10 +1336,11 @@
 
 	<!-- Key legend. A cull pass is fast and destructive-ish; the mistake to
 	     prevent is pressing a key whose meaning you half-remember. -->
-	<div class="shrink-0 flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1 bg-zinc-950/90 border-b border-zinc-800 text-[11px] text-zinc-500">
+	{#if showKeys}
+	<div class="shrink-0 flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1 bg-zinc-950/90 border-b border-zinc-800 text-[11px] text-zinc-400">
 		{#each [
 			['1–5', 'rate'], ['0', 'clear rating'], ['X', 'reject (toggle)'], ['B', 'keep this, reject rest of burst'],
-			['T', 'to do'], ['S', 'search species'], ['A', 'last species again'], ['E', 'edit in Affinity'],
+			['T', 'to do'], ['S', 'search species'], ['A', 'last species again'], ['Enter', 'accept the guess'], ['E', 'edit in Affinity'],
 			['← →', 'prev / next'], ['⇧← ⇧→', 'prev / next moment'],
 			['Del', 'trash file'], ['dbl-click', '75% / back to fit'], ['click', '100%'], ['wheel', 'zoom'], ['F', 'fit / 1:1'], ['Esc', 'exit'],
 		] as [key, what]}
@@ -1299,10 +1349,11 @@
 				{what}
 			</span>
 		{/each}
-		<span class="ml-auto text-zinc-600">
+		<span class="ml-auto text-zinc-500">
 			Rating, reject, to do and species are catalogue-only — nothing is deleted except <kbd class="px-1 rounded bg-zinc-800 border border-zinc-700 text-zinc-400 font-mono text-[10px]">Del</kbd>
 		</span>
 	</div>
+	{/if}
 
 	<div class="flex-1 flex min-h-0 relative">
 	<!-- Image area. Click/double-click zoom has a keyboard equivalent (F, fit/1:1),
@@ -1381,7 +1432,7 @@
 			info={cullInfo}
 			loading={cullInfoLoading}
 			bind:scope={cullScope}
-			last={cullLast}
+			recent={cullRecent}
 			bind:searchEl={cullSearchEl}
 			onApply={cullApplySpecies}
 			onRemove={cullRemoveSpecies}
@@ -1401,12 +1452,15 @@
 		style="scrollbar-width:thin;scrollbar-color:#3f3f46 transparent;"
 	>
 		{#each reviewPhotos as fp, fi (fp.id)}
+			{@const b = burstInfo[fp.id]}
+			<!-- Each thumbnail carries what you decided: a bar over a burst's frames (bright on the sharpest),
+			     stars, a red bar for reject, a blue dot for To do. -->
 			<button
 				data-fidx={fi}
 				onclick={() => { saveScroll(); reviewIdx = fi; }}
-				class="shrink-0 w-16 h-16 rounded overflow-hidden border-2 transition-all
-					{fi === reviewIdx ? 'border-violet-400 opacity-100' : 'border-transparent opacity-50 hover:opacity-80'}"
-				title={fp.filename}
+				class="relative shrink-0 w-16 h-16 rounded overflow-hidden border-2 transition-all
+					{fi === reviewIdx ? 'border-violet-400 opacity-100' : 'border-transparent opacity-60 hover:opacity-90'}"
+				title="{fp.filename}{b ? (b.focus_stack ? ' · focus stack' : ` · burst ${b.rank + 1}/${b.size}${b.rank === 0 ? ', sharpest' : ''}`) : ''}"
 			>
 				<img
 					src="/media/thumbnail/{fp.id}?size=sm"
@@ -1414,6 +1468,10 @@
 					class="w-full h-full object-cover"
 					loading="lazy"
 				/>
+				{#if b}<span class="absolute left-0 right-0 top-0 {b.rank === 0 && !b.focus_stack ? 'h-1.5 bg-amber-400' : b.focus_stack ? 'h-1 bg-sky-400/80' : 'h-1 bg-amber-500/50'}"></span>{/if}
+				{#if fp.rating > 0}<span class="absolute right-0.5 top-2 text-[9px] leading-none text-yellow-400 drop-shadow">{'★'.repeat(fp.rating)}</span>{/if}
+				{#if fp.color_label === 1}<span class="absolute left-0 right-0 bottom-0 h-1 bg-red-500"></span>{/if}
+				{#if todoIds.has(fp.id)}<span class="absolute left-1 bottom-1.5 w-2 h-2 rounded-full bg-sky-400"></span>{/if}
 			</button>
 		{/each}
 	</div>

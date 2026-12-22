@@ -360,16 +360,3 @@ class AppLog(Base):
     )
 
 
-class SavedSearch(Base):
-    """Persisted filter + sort definition (smart album / saved search)."""
-    __tablename__ = "saved_searches"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    name: Mapped[str] = mapped_column(Text, nullable=False)
-    description: Mapped[Optional[str]] = mapped_column(Text)
-    filters: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
-    sort: Mapped[str] = mapped_column(Text, nullable=False, default="taken_at_desc")
-    pin_to_sidebar: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
-

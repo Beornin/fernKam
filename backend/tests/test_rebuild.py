@@ -54,6 +54,25 @@ def test_every_step_passes_real_values() -> None:
     assert sorted(called) == sorted(n for _, n in JOBS), called
 
 
+def test_faces_scan_new_photos_unless_asked() -> None:
+    """Rebuild's Faces step looks at photos not scanned yet; "scan again" is the user's tick."""
+    seen = []
+
+    async def scan(db, req):
+        seen.append(req.redo)
+        return {"task_id": None, "message": ""}
+
+    real = library.scan_faces
+    library.scan_faces = scan
+    try:
+        asyncio.run(rebuild._start("faces", object(), "Some/Folder"))
+        asyncio.run(rebuild._start("faces", object(), "Some/Folder", True))
+    finally:
+        library.scan_faces = real
+    assert seen == [False, True], seen
+    assert inspect.signature(rebuild.rebuild).parameters["redo_faces"].default.default is False
+
+
 def test_pasted_disk_path_is_a_folder() -> None:
     from fernkam.config import get_settings
     from fernkam.services.photo_query import rel_album
@@ -66,5 +85,6 @@ def test_pasted_disk_path_is_a_folder() -> None:
 
 if __name__ == "__main__":
     test_every_step_passes_real_values()
+    test_faces_scan_new_photos_unless_asked()
     test_pasted_disk_path_is_a_folder()
     print("ok")

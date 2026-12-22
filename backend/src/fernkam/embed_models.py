@@ -296,37 +296,47 @@ class _Runtime:
                 self.t_out = _pick_output(self.text, ("text_embeds", "pooler_output", "embeddings"))
         return self.text
 
-    def embed_images(self, sources: Iterable) -> list[Optional[np.ndarray]]:
+    def prepare(self, sources: list) -> tuple[Optional[np.ndarray], list[int]]:
+        """The CPU half of embed_images for up to `batch` sources: the readable ones preprocessed
+        into one input of the one shape the session ever sees (None if none were readable), and
+        which of the sources they are. Needs load_vision() done; safe on any thread, so it can run
+        ahead of the GPU."""
         from PIL import Image
 
-        sess = self.load_vision()
-        dtype = np.float16 if "float16" in self.v_in.type else np.float32
+        batch, keep = [], []
+        for i, s in enumerate(sources):
+            try:
+                img = s if hasattr(s, "mode") else Image.open(s)
+                batch.append(self.pre(img))
+                keep.append(i)
+            except Exception as exc:
+                logger.debug("[%s] skip %s: %s", self.key, s, exc)
+        if not batch:
+            return None, keep
+        x = np.stack(batch).astype(np.float16 if "float16" in self.v_in.type else np.float32)
+        if len(batch) < self.batch:
+            # Always the same input shape. onnxruntime plans and keeps a
+            # separate set of GPU buffers (and cuDNN benchmarks a new
+            # workspace) for every batch size it sees. Short batches (a
+            # chunk's tail, or one with unreadable photos) add more as a
+            # run goes on, the likely reason SigLIP 2 filled 24 GB mid-run.
+            x = np.concatenate([x, np.repeat(x[-1:], self.batch - len(batch), axis=0)])
+        return x, keep
+
+    def infer(self, x: np.ndarray, n: int) -> np.ndarray:
+        """The GPU half: unit vectors for the first n rows of an input made by prepare()."""
+        vecs = run_session(self.vision, [self.v_out], {self.v_in.name: x})[0][:n]
+        return _l2(np.asarray(vecs, dtype=np.float32).reshape(n, -1))
+
+    def embed_images(self, sources: Iterable) -> list[Optional[np.ndarray]]:
+        self.load_vision()
         srcs = list(sources)
         out: list[Optional[np.ndarray]] = [None] * len(srcs)
         for start in range(0, len(srcs), self.batch):
-            batch, keep = [], []
-            for i in range(start, min(start + self.batch, len(srcs))):
-                s = srcs[i]
-                try:
-                    img = s if hasattr(s, "mode") else Image.open(s)
-                    batch.append(self.pre(img))
-                    keep.append(i)
-                except Exception as exc:
-                    logger.debug("[%s] skip %s: %s", self.key, s, exc)
-            if not batch:
-                continue
-            x, n = np.stack(batch).astype(dtype), len(batch)
-            if n < self.batch:
-                # Always the same input shape. onnxruntime plans and keeps a
-                # separate set of GPU buffers (and cuDNN benchmarks a new
-                # workspace) for every batch size it sees. Short batches (a
-                # chunk's tail, or one with unreadable photos) add more as a
-                # run goes on, the likely reason SigLIP 2 filled 24 GB mid-run.
-                x = np.concatenate([x, np.repeat(x[-1:], self.batch - n, axis=0)])
-            vecs = run_session(sess, [self.v_out], {self.v_in.name: x})[0][:n]
-            vecs = _l2(np.asarray(vecs, dtype=np.float32).reshape(n, -1))
-            for slot, v in zip(keep, vecs):
-                out[slot] = v
+            x, keep = self.prepare(srcs[start:start + self.batch])
+            if x is not None:
+                for i, v in zip(keep, self.infer(x, len(keep))):
+                    out[start + i] = v
         return out
 
     def embed_text(self, texts: list[str]) -> np.ndarray:

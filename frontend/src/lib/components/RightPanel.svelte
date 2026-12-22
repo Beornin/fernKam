@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Latin from '$lib/components/Latin.svelte';
 	import { api, type PhotoDetail } from '$lib/api';
 	import { Info, Tag, X, ChevronRight, Star, MapPin } from '@lucide/svelte';
 	import { goto } from '$app/navigation';
@@ -238,7 +239,7 @@
 									class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-xs text-zinc-300 transition-colors"
 								>
 									<Tag size={10} class="text-zinc-500" />
-									{tag.name}
+									<Latin name={tag.name} />
 								</a>
 							{/each}
 						</div>

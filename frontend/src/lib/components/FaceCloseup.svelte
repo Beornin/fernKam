@@ -10,11 +10,13 @@
 		startIndex,
 		onClose,
 		onMutate,
+		onOpenPhoto,
 	}: {
 		faces: FaceOut[];
 		startIndex: number;
 		onClose: () => void;
 		onMutate?: (faceId: string, action: 'reassigned' | 'deleted' | 'unconfirmed') => void;
+		onOpenPhoto: (photoId: number) => void;
 	} = $props();
 
 	// svelte-ignore state_referenced_locally (the face to open on; stepping prev/next moves it)
@@ -113,11 +115,11 @@
 			<div class="flex flex-col items-center gap-4">
 				<div class="relative">
 					{#key face.id}
-						<img
+						<button ondblclick={() => onOpenPhoto(face.photo_id)} title="Double-click to open the photo" class="block"><img
 							src="/media/face/{face.id}?size=480"
 							alt="Face close-up"
 							class="w-[420px] h-[420px] max-w-[60vw] max-h-[55vh] object-cover rounded-2xl border border-zinc-700 shadow-2xl"
-						/>
+						/></button>
 					{/key}
 					{#if busy}
 						<div class="absolute inset-0 flex items-center justify-center bg-black/50 rounded-2xl">

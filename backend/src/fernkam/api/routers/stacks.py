@@ -1,4 +1,4 @@
-"""RAW/JPG stack endpoints: list, detail, tree, detect, tag-sync, set-cover."""
+"""RAW/JPG stack endpoints: list, detail, tree, detect, tag-sync."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -107,22 +107,6 @@ async def detect(db: DB, album_path: Optional[str] = Body(None, embed=True)) -> 
         album_path = album_path.lstrip("/")
     result = await detect_stacks(db, album_path=album_path)
     return result
-
-
-@router.post("/{stack_id}/set-cover")
-async def set_cover(stack_id: int, db: DB, photo_id: int = Body(..., embed=True)) -> dict:
-    stack = (await db.execute(select(PhotoStack).where(PhotoStack.id == stack_id))).scalar_one_or_none()
-    if not stack:
-        raise HTTPException(404, "Stack not found")
-    member = (await db.execute(
-        select(Photo).where(Photo.id == photo_id, Photo.stack_id == stack_id)
-    )).scalar_one_or_none()
-    if not member:
-        raise HTTPException(400, "Photo is not a member of this stack")
-    stack.cover_photo_id = photo_id
-    stack.updated_at = datetime.now(timezone.utc)
-    await db.commit()
-    return {"stack_id": stack_id, "cover_photo_id": photo_id}
 
 
 @router.post("/{stack_id}/sync-tags")

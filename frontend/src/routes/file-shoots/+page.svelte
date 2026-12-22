@@ -2,6 +2,7 @@
 	// File shoots: the intake folder's (AA_RAW's) shoots, each shot guessed from approved photos
 	// (backend: cull.py guess_shoot). Nothing moves until you approve a row and press File; filing is
 	// Cull's own (tag every version, then /cull/file, which then runs Portfolio keywords and DB → Files).
+	import Latin from '$lib/components/Latin.svelte';
 	import { onMount } from 'svelte';
 	import { api, type CullDest, type CullShot, type CullShoot, type CullTag } from '$lib/api';
 	import { ask, notify, toast } from '$lib/dialog.svelte';
@@ -21,6 +22,10 @@
 	let changing = $state<number | 'sel' | null>(null);
 	let q = $state('');
 	let found = $state<CullTag[]>([]);
+	let adding = $state(false);                        // the new-species form under Change…
+	let nw = $state({ common: '', latin: '', group: 0, sub: 0 });
+	let groups = $state<CullTag[]>([]);                // Wildlife's groups
+	let subs = $state<CullTag[]>([]);                  // the chosen group's sub-groups
 	let preview = $state<{ ids: number[]; i: number } | null>(null);
 	let busy = $state(false);
 
@@ -109,7 +114,7 @@
 			target = rs[rs.length - 1];
 		}
 		target.looks.push(...looks);
-		target.approved = false;
+		target.approved = true;   // choosing the species is the approval, as Approve is on a suggested row
 		target.picked = true;   // your choice now, so its guess % no longer applies
 		rowsBy[s] = rs.filter(r => r.looks.length);
 		changing = null;
@@ -117,6 +122,35 @@
 	}
 
 	const focus = (el: HTMLElement) => el.focus();   // autofocus doesn't fire on inserted inputs
+	const field = 'w-full bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-violet-500';
+	$effect(() => { if (changing === null) adding = false; });
+
+	async function loadSubs(group: number) {
+		nw.sub = 0;
+		subs = group ? (await api.cull.species({ group_id: group })).filter(t => t.kids) : [];
+	}
+
+	// + New species…: what you typed fills the form ("Common (Latin)", as a folder is named, fills both boxes);
+	// the group starts as the one these shots were guessed in, else the last one used.
+	function openNew(r: Row | null) {
+		const m = q.trim().match(/^(.+?)\s*\(([^()]+)\)$/);
+		[nw.common, nw.latin] = m ? [m[1], m[2]] : [q.trim(), ''];
+		const from = r ?? rows.find(x => x.looks.some(l => sel.has(l.id)));   // Another species…: the row the first picked shot is in
+		nw.group = groups.find(g => g.name === (from?.tag ? dests[from.tag]?.group : ''))?.id || nw.group || groups[0]?.id || 0;
+		adding = true;
+		loadSubs(nw.group);
+	}
+
+	async function addSpecies() {
+		try {
+			const t = await api.cull.addSpecies({ common: nw.common, latin: nw.latin, parent_id: nw.sub || nw.group });
+			toast(t.created ? `Added ${t.name}; its folder is made when you File` : `${t.name} is already a tag: using it`);
+			if (t.note) toast(t.note, 'danger');
+			await pick(t);
+		} catch (e) {
+			notify(`Could not add the species: ${e instanceof Error ? e.message : e}`, 'danger');
+		}
+	}
 
 	// Guess this shoot again: what you approved since counts now (guesses come straight from approved photos).
 	async function reguess() {
@@ -177,12 +211,12 @@
 	function onKeydown(e: KeyboardEvent) {
 		if (preview) return;
 		if (e.key === 'Escape') { changing = null; sel = new Set(); }
-		if ((e.target as HTMLElement).closest('input')) return;
+		if ((e.target as HTMLElement).closest('input, select')) return;
 		if (e.key === 'ArrowDown' && cur < shoots.length - 1) { e.preventDefault(); show(cur + 1); }
 		if (e.key === 'ArrowUp' && cur > 0) { e.preventDefault(); show(cur - 1); }
 	}
 
-	onMount(load);
+	onMount(() => { load(); api.cull.groups().then(g => groups = g); });
 </script>
 
 <svelte:window onkeydown={onKeydown} />
@@ -195,10 +229,36 @@
 		<div class="flex flex-wrap gap-1 mt-1">
 			{#each choices(r) as t (t.id)}
 				<button onclick={() => pick(t)} class="text-[11px] px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300 hover:bg-zinc-700">
-					{t.name}{t.share != null ? ` ${pct(t.share)}` : ''}</button>
+					<Latin name={t.name} />{t.share != null ? ` ${pct(t.share)}` : ''}</button>
 			{/each}
-			{#if q.trim() && !found.length}<span class="text-[11px] text-zinc-500">No species tag matches; add it in Tags first.</span>{/if}
+			{#if q.trim() && !found.length}<span class="text-[11px] text-zinc-500">No species tag matches.</span>{/if}
+			<button onclick={() => openNew(r)} class="text-[11px] px-2 py-0.5 rounded-full border border-dashed border-violet-500 text-violet-300 hover:bg-violet-950">+ New species…</button>
 		</div>
+		{#if adding}
+			<form onsubmit={(e) => { e.preventDefault(); addSpecies(); }} class="mt-2 rounded border border-violet-700 bg-zinc-950 p-2 space-y-1.5">
+				<div class="grid grid-cols-2 gap-1.5">
+					<input use:focus bind:value={nw.common} placeholder="Common name" class={field} />
+					<input bind:value={nw.latin} placeholder="Latin: Genus species" class={field} />
+				</div>
+				<div class="flex gap-1.5">
+					<select bind:value={nw.group} onchange={(e) => loadSubs(+e.currentTarget.value)} class={field}>
+						{#each groups as g (g.id)}<option value={g.id}>{g.name}</option>{/each}
+					</select>
+					{#if subs.length}
+						<select bind:value={nw.sub} class={field}>
+							<option value={0}>no sub-group</option>
+							{#each subs as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
+						</select>
+					{/if}
+				</div>
+				<p class="text-[11px] text-zinc-500">Makes the tag "Common (Latin)" and approves these shots as it. File approved then makes its Portfolio folder; GBIF and Status tags follow.</p>
+				<div class="flex gap-1.5">
+					<button type="submit" disabled={!nw.common.trim() || !nw.latin.trim() || !nw.group}
+						class="px-2 py-1 rounded bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-40">Add and use</button>
+					<button type="button" onclick={() => adding = false} class="px-2 py-1 rounded bg-zinc-800 text-zinc-300">Cancel</button>
+				</div>
+			</form>
+		{/if}
 	</div>
 {/snippet}
 
@@ -277,7 +337,7 @@
 					</div>
 					<div class="text-xs min-w-0">
 						{#if d}
-							<p class="text-sm font-semibold text-zinc-100">{d.name}
+							<p class="text-sm font-semibold text-zinc-100"><Latin name={d.name} />
 								{#if r.picked}<span class="ml-1 text-[10px] font-medium px-1.5 rounded-full bg-violet-900 text-violet-200">your pick</span>
 								{:else}<span class="ml-1 text-[10px] font-medium px-1.5 rounded-full text-white {tierClass[tier(m)]}" title="The weakest shot's agreement">{tier(m)} · {pct(m)}</span>{/if}
 							</p>

@@ -31,10 +31,10 @@ database and to your files.
 ## Features
 
 - **Browse**: album folders mirrored from disk, a timeline, hierarchical tags (`ltree`), star
-  ratings, colour labels, a GPS map, and smart albums (saved searches).
+  ratings, colour labels and a GPS map.
 - **Search**: full-text search over filenames, titles, captions, tags, camera and lens
   (`pg_trgm` + `tsvector`), plus combinable filters.
-- **Semantic search** (*Discover*): type "dog on a beach" and get matching photos, even
+- **Picture search** (in **Find anything**, Ctrl+K): type "dog on a beach" and get matching photos, even
   untagged ones. It uses CLIP image embeddings in pgvector with an HNSW index. The same index
   finds visually similar photos and near-duplicates, and suggests tags for untagged photos
   based on the tags you have approved.
@@ -187,8 +187,8 @@ uv run fernkam serve
 Open <http://localhost:8000>. The first start scans everything under `LIBRARY_ROOT` in the
 background (metadata, thumbnails, and face detection as it goes); watch it in the status bar.
 After that, every start refreshes whatever changed on disk, and the library is watched while
-fernKam runs. **Quick Scan** on the Home page runs the same scan on demand. For semantic search,
-open **Discover** and start indexing; after that, new and re-edited photos are indexed
+fernKam runs. **Quick Scan** on the Home page runs the same scan on demand. For picture search,
+open **Picture search** (Ctrl+K) and start indexing; after that, new and re-edited photos are indexed
 automatically. The CLIP model (~600 MB) downloads on first use. So does the face model
 (~300 MB), on the first scan.
 
@@ -197,8 +197,8 @@ automatically. The CLIP model (~600 MB) downloads on first use. So does the face
 A good first session, once the first scan is done:
 
 1. **Look around.** **Albums** mirrors your folders, **Timeline** and **Map** show when and
-   where, **Search** finds text, camera and lens, and **Discover** finds things by description
-   ("heron in flight") once its index is built.
+   where, **Search** finds text, camera and lens, and **Find anything** (Ctrl+K) jumps to names and
+   finds photos by description ("heron in flight") once the search index is built.
 2. **People.** **Face Review** shows the faces found. Name a few photos of each person; fernKam
    then suggests that person elsewhere, and auto-confirm (with a sensitivity slider) takes the
    confident ones. Unknown faces are clustered, so a whole group can be named at once.
@@ -245,7 +245,7 @@ Tag Review works with CLIP alone. These make its suggestions much better. All of
 optional, runs locally, and is managed from **Tag Review → Models**. With a 24 GB GPU
 (RTX 3090/4090) the recommended set is SigLIP 2 at 512 px, BioCLIP 2 and `qwen3-vl:32b`.
 
-1. **CLIP**: open **Discover** and index the library (~600 MB download). Find-by-name uses
+1. **CLIP**: open **Picture search** and index the library (~600 MB download). Find-by-name uses
    its text tower.
 2. **SigLIP 2 (512 px)**: **Install and index** (1.7 GB). Or from `backend/`:
    `uv run fernkam download-model siglip2_512 --text`, then **Index library** in the panel.

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Latin from '$lib/components/Latin.svelte';
 	import { ask, notify } from '$lib/dialog.svelte';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
@@ -239,7 +240,7 @@
 							{isSelected ? 'text-amber-300' : 'text-zinc-300 hover:text-white'}"
 						onclick={() => selectTag(tag)}
 						title={tag.path}
-					>{tag.name}</button>
+					><Latin name={tag.name} /></button>
 
 					<!-- hidden, not just invisible: otherwise every name is cut short for buttons that aren't showing -->
 					<div class="items-center gap-0 shrink-0 {selectedTagIds.has(tag.id) ? 'flex' : 'hidden group-hover:flex'}">

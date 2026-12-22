@@ -12,6 +12,7 @@ WHERE matches its predicate literally.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import shutil
 import time
@@ -25,8 +26,6 @@ from fernkam.background import spawn
 from fernkam import embed_models as em
 
 logger = logging.getLogger(__name__)
-
-_BATCH = 32
 
 
 @dataclass(frozen=True)
@@ -134,35 +133,68 @@ async def ensure_hnsw(db, key: str) -> None:
 
 # ── indexing ─────────────────────────────────────────────────────────────────
 
-async def embed_photo_rows(bdb, key: str, rows, on_progress=None, is_cancelled=None) -> tuple[int, int]:
-    """Embed (id, album_path, filename) rows with a model into photo_embeddings.
-    Returns (embedded, unreadable). Commits per batch."""
+async def embed_chunks(bdb, rows, size: str, step: int, prepare, infer, write,
+                       on_progress=None, is_cancelled=None) -> tuple[int, int]:
+    """Embed (id, album_path, filename) rows `step` at a time, keeping the GPU busy: the next
+    chunks' thumbnails are read and preprocessed on the indexing threads while it runs this one, and
+    this one's rows are written to the database while it runs the next. Decoding and inference used
+    to take turns (the GPU idle about half the time).
+
+    prepare(images) -> (input or None, indexes of the readable images)   blocking, on a decoding thread
+    infer(input, n) -> n vectors                                          blocking, waits for the GPU
+    write(chunk, keep, vectors)                                           async: saves rows chunk[keep[i]]
+    Returns (embedded, unreadable). Commits per chunk."""
+    from fernkam import indexing
     from fernkam.api.routers.semantic import load_photo_image
 
     loop = asyncio.get_running_loop()
-    size = em.MODELS[key].thumb
-    ok = skipped = 0
-    for start in range(0, len(rows), _BATCH):
-        if is_cancelled and await is_cancelled():
-            break
-        chunk = rows[start:start + _BATCH]
-        imgs = await loop.run_in_executor(None, lambda c=chunk: [load_photo_image(*r, size) for r in c])
-        idx = [i for i, im in enumerate(imgs) if im is not None]
-        skipped += len(chunk) - len(idx)
-        if idx:
-            vecs = await loop.run_in_executor(None, em.embed_images, key, [imgs[i] for i in idx])
-            params = [{"pid": chunk[i][0], "v": pgvec(v)} for i, v in zip(idx, vecs) if v is not None]
-            if params:
-                await bdb.execute(text(f"""
-                    INSERT INTO photo_embeddings (photo_id, model, v)
-                    VALUES (:pid, '{key}', CAST(:v AS vector))
-                    ON CONFLICT (photo_id, model) DO UPDATE SET v = EXCLUDED.v, created_at = now()
-                """), params)
-                await bdb.commit()
-                ok += len(params)
-        if on_progress:
-            await on_progress(min(start + _BATCH, len(rows)), ok, skipped)
+    chunks = [rows[i:i + step] for i in range(0, len(rows), step)]
+
+    def decode(chunk):
+        return prepare([load_photo_image(*r, size) for r in chunk])
+
+    ok = skipped = done = 0
+    pending = None
+    try:
+        async with contextlib.aclosing(indexing.prefetch(chunks, decode)) as stream:
+            async for chunk, (x, keep) in stream:
+                if is_cancelled and await is_cancelled():
+                    break
+                skipped += len(chunk) - len(keep)
+                if keep:
+                    vecs = await loop.run_in_executor(None, infer, x, len(keep))
+                    if pending:
+                        await pending
+                    pending = asyncio.ensure_future(write(chunk, keep, vecs))
+                    ok += len(keep)
+                done += len(chunk)
+                if on_progress:
+                    await on_progress(done, ok, skipped)
+    except BaseException:
+        if pending:
+            pending.cancel()   # the job failed; its caller reports that and closes the session
+        raise
+    if pending:
+        await pending
     return ok, skipped
+
+
+async def embed_photo_rows(bdb, key: str, rows, on_progress=None, is_cancelled=None) -> tuple[int, int]:
+    """Embed (id, album_path, filename) rows with a model into photo_embeddings.
+    Returns (embedded, unreadable). Commits per batch."""
+    rt = em.runtime(key)
+    await asyncio.get_running_loop().run_in_executor(None, rt.load_vision)   # not on a decoding thread
+
+    async def write(chunk, keep, vecs) -> None:
+        await bdb.execute(text(f"""
+            INSERT INTO photo_embeddings (photo_id, model, v)
+            VALUES (:pid, '{key}', CAST(:v AS vector))
+            ON CONFLICT (photo_id, model) DO UPDATE SET v = EXCLUDED.v, created_at = now()
+        """), [{"pid": chunk[i][0], "v": pgvec(v)} for i, v in zip(keep, vecs)])
+        await bdb.commit()
+
+    return await embed_chunks(bdb, rows, em.MODELS[key].thumb, rt.batch, rt.prepare, rt.infer, write,
+                              on_progress, is_cancelled)
 
 
 async def missing_rows(db, key: str, ids: Optional[list[int]] = None) -> list[tuple]:

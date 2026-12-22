@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Latin from '$lib/components/Latin.svelte';
 	import { api, type AlbumNode } from '$lib/api';
 	import { FolderOpen, Folder, ChevronRight, ChevronDown, Images } from '@lucide/svelte';
 
@@ -55,7 +56,7 @@
 							href="/photos?album_path={encodeURIComponent(node.path)}"
 							class="flex-1 text-sm text-zinc-200 hover:text-white truncate"
 						>
-							{node.name}
+							<Latin name={node.name} />
 						</a>
 
 						<span class="text-xs text-zinc-600 flex items-center gap-1">

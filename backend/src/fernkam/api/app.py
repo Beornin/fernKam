@@ -39,7 +39,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
-from fernkam.api.routers import albums, backup, cull, debug, dedup, faces, geocode, logs as logs_router, media, outside_changes, people, photos, saved_searches, semantic, stacks, sync, tag_review, tags, workflows
+from fernkam.api.routers import albums, backup, cull, debug, dedup, faces, geocode, logs as logs_router, media, outside_changes, people, photos, semantic, stacks, summary, sync, tag_review, tags, workflows
 from fernkam.db.session import get_async_engine
 from fernkam.task_manager import TaskConflict
 
@@ -147,6 +147,13 @@ async def lifespan(app: FastAPI):
         await ensure_tasks(get_async_engine())
     except Exception as _e:
         print(f"[tasks] setup failed: {_e}", flush=True)
+
+    # The saved Maintenance › Indexing threads setting
+    try:
+        from fernkam import indexing
+        await indexing.load()
+    except Exception as _e:
+        print(f"[indexing] could not load the thread count: {_e}", flush=True)
 
     # Ensure person_centroids table + det_score column exist; drop TWINS-blocking index
     try:
@@ -395,7 +402,6 @@ app.include_router(logs_router.router, prefix="/api/logs", tags=["logs"])
 app.include_router(media.router, prefix="/media", tags=["media"])
 app.include_router(dedup.router, prefix="/api/dedup", tags=["dedup"])
 app.include_router(geocode.router, prefix="/api/geocode", tags=["geocode"])
-app.include_router(saved_searches.router, prefix="/api/saved-searches", tags=["saved-searches"])
 app.include_router(stacks.router, prefix="/api/stacks", tags=["stacks"])
 app.include_router(workflows.router, prefix="/api/workflows", tags=["workflows"])
 app.include_router(semantic.router, prefix="/api/semantic", tags=["semantic"])
@@ -403,6 +409,7 @@ app.include_router(debug.router, prefix="/api/debug", tags=["debug"])
 app.include_router(outside_changes.router, prefix="/api/outside-changes", tags=["outside-changes"])
 app.include_router(tag_review.router, prefix="/api/tag-review", tags=["tag-review"])
 app.include_router(cull.router, prefix="/api/cull", tags=["cull"])
+app.include_router(summary.router, prefix="/api/summary", tags=["summary"])
 
 # One-off tools kept on this machine only (git-ignored routers/local_*.py),
 # served at /api/<name without "local_">, e.g. local_foo_bar -> /api/foo-bar.

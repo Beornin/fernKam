@@ -23,10 +23,11 @@ from sqlalchemy import text
 
 from fernkam import auto_write
 from fernkam.api.deps import DB
+from fernkam.api.routers.tags import create_tag
 from fernkam.background import spawn
 from fernkam.config import BACKEND_DIR, get_settings
 from fernkam.media_types import RAW_EXTENSIONS
-from fernkam.workflows.export_web import IMAGES, _key, core_stem, folder_species
+from fernkam.workflows.export_web import IMAGES, _key, _match_key, core_stem, folder_species
 
 router = APIRouter()
 
@@ -113,6 +114,34 @@ async def species(db: DB, group_id: Optional[int] = Query(None), q: str = Query(
             FROM tags t JOIN tags p ON p.id = t.parent_id
             WHERE t.parent_id = :g AND NOT t.is_fact ORDER BY t.name"""), {"g": group_id})).all()
     return [{"id": r.id, "name": r.name, "group": r.grp, "kids": r.kids} for r in rows]
+
+
+@router.post("/species")
+async def add_species(db: DB, common: str = Body(...), latin: str = Body(...), parent_id: int = Body(...)) -> dict:
+    """A species the tags lack: "Common (Latin)" under a Wildlife group (or one of its sub-groups), named as its
+    Portfolio folder will be. Filing makes the folder; the after-filing pass then links GBIF and adds the Status
+    tags. A species with that Latin name already there comes back as it is (created: false). `note` is a
+    warning to show: GBIF spells the Latin name differently, or doesn't know it (a typo, or GBIF can't be reached)."""
+    common, latin = " ".join(common.split()), " ".join(latin.split())
+    name = f"{common} ({latin})"
+    # The folder takes this name: it must read back as "Common (Latin)" and be a legal Windows folder name.
+    if not common or not (sp := folder_species(name)) or re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
+        raise HTTPException(422, 'Give a common name and a Latin name like "Genus species" (none of / \\ : * ? " < > |)')
+    dup = (await db.execute(text(f"SELECT t.id, t.name FROM tags t WHERE {_SPECIES} AND lower(t.name) LIKE :p LIMIT 1"),
+                            {"p": f"%({sp['latin'].lower()})"})).first()
+    if dup:
+        return {"id": dup.id, "name": dup.name, "created": False, "note": None}
+    if not (await db.execute(text("""
+            SELECT 1 FROM tags g WHERE g.id = :p AND g.path <@ 'Wildlife' AND nlevel(g.path) >= 2 AND NOT g.is_fact
+              AND (nlevel(g.path) = 2 OR EXISTS (SELECT 1 FROM tags c WHERE c.parent_id = g.id))"""), {"p": parent_id})).first():
+        raise HTTPException(422, "Pick one of Wildlife's groups")
+    tag = await create_tag(db, name=name, parent_id=parent_id, is_person=False)
+    taxa: dict = {}
+    key = await _match_key(sp["latin"], taxa)
+    spelled = next((v for (k, _), v in taxa.items() if k == "spelled"), None)
+    note = (f'GBIF spells it "{spelled}"; the tag keeps your spelling.' if spelled else None if key else
+            f'GBIF does not know "{sp["latin"]}": a typo, or GBIF can\'t be reached. The tag is made; check the spelling.')
+    return {"id": tag.id, "name": tag.name, "created": True, "note": note}
 
 
 async def _todo_tag(db) -> int:

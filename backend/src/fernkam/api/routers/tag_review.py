@@ -331,7 +331,7 @@ async def find_by_name(tag_id: int, db: DB) -> dict:
         raise HTTPException(400, "This tag is already learning from your decisions")
     if not r["models"]:
         raise HTTPException(400, "No image model with a text tower is indexed. "
-                                 "Index CLIP on Discover, or add a model's text tower under Models.")
+                                 "Index CLIP on Picture search, or add a model's text tower under Models.")
     return r
 
 
@@ -409,7 +409,7 @@ async def models(db: DB) -> dict:
     counts = await embed_index.indexed_counts(db)
     total = (await db.execute(text(
         "SELECT count(*) FROM photos WHERE status = 1 AND media_type IN ('image', 'video')"))).scalar_one()
-    out = [{"key": "clip", "label": "CLIP", "purpose": "The search index behind Discover. Fast, general.",
+    out = [{"key": "clip", "label": "CLIP", "purpose": "The search index behind Picture search. Fast, general.",
             "installed": clip_embed.models_downloaded(), "text_installed": clip_embed.models_downloaded(),
             "indexed": counts["clip"], "source": "builtin"}]
     for m in embed_models.MODELS.values():

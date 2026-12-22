@@ -136,18 +136,3 @@ async def run_geocoding(
 
     spawn(_run())
     return {"task_id": task_id, "status": "started"}
-
-
-@router.get("/countries", response_model=list[dict])
-async def list_countries(db: DB) -> list[dict]:
-    """Distinct country codes that have geocoded photos, sorted by count desc."""
-    rows = (await db.execute(text("""
-        SELECT country_code, state, COUNT(*) AS photo_count
-        FROM photos
-        WHERE status = 1 AND country_code IS NOT NULL AND country_code <> ''
-        GROUP BY country_code, state
-        ORDER BY photo_count DESC
-        LIMIT 500
-    """))).fetchall()
-    return [{"country_code": r.country_code, "state": r.state, "photo_count": r.photo_count}
-            for r in rows]

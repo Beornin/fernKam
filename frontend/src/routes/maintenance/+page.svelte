@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { Database, HardDrive, RefreshCw, ArrowRight, CheckCircle, AlertCircle, Loader2, FolderSearch, Gauge, Wrench, Sparkles } from '@lucide/svelte';
+	import { Database, HardDrive, RefreshCw, ArrowRight, CheckCircle, AlertCircle, Loader2, FolderSearch, Gauge, Wrench, Sparkles, Trash2 } from '@lucide/svelte';
 	import { api } from '$lib/api';
 	import { ask } from '$lib/dialog.svelte';
 	import { formatBytes } from '$lib/format';
@@ -13,15 +13,14 @@
 
 	let loadingStatus = $state(false);
 
-	// ── Rescan Library ──
+	// ── Scan library ──
 	let rescanning = $state(false);
 	let rescanResult = $state<string | null>(null);
 
 	async function pollRescanTask(taskId: string) {
 		for (;;) {
 			await new Promise(r => setTimeout(r, 1500));
-			const { tasks } = await api.sync.tasks();
-			const t = tasks.find(x => x.id === taskId);
+			const t = await api.sync.task(taskId);
 			if (!t) break;
 			if (t.status === 'completed') { rescanResult = t.message; break; }
 			if (t.status === 'failed') { rescanResult = `Failed: ${t.message}`; break; }
@@ -68,8 +67,7 @@
 	async function pollBgTask(taskId: string, onDone: (message: string) => void) {
 		for (;;) {
 			await new Promise(r => setTimeout(r, 1500));
-			const { tasks } = await api.sync.tasks();
-			const t = tasks.find(x => x.id === taskId);
+			const t = await api.sync.task(taskId);
 			if (!t || (t.status !== 'running' && t.status !== 'pending')) {   // also cancelled
 				onDone(t ? t.message : 'Done');
 				break;
@@ -261,10 +259,10 @@
 	const REBUILD: { key: string; label: string; help: string; whole?: boolean }[] = [
 		{ key: 'files', label: 'Files', help: 'Walks the folder: imports new files, re-reads changed ones, matches files moved or renamed outside fernKam by content, removes entries for files that are gone. New photos outside the prep folders get faces, search vectors and place names.' },
 		{ key: 'metadata', label: 'Metadata', help: "Re-reads each file's metadata with exiftool: date, camera, lens, GPS, orientation, size, rating, label, title, caption, tags. A value changed only in fernKam is kept; changed in both, the file's value wins. Files modified since the last read get a new fingerprint." },
-		{ key: 'hashes', label: 'Fingerprints', help: "Recomputes each file's SHA-256, used to find duplicates and to recognise files moved or renamed outside fernKam. Reads every byte of every file." },
-		{ key: 'thumbnails', label: 'Thumbnails', help: 'Deletes and remakes the cached thumbnails (4 sizes) of every photo. Not videos.' },
+		{ key: 'hashes', label: 'Fingerprints', help: "Recomputes the SHA-256 of files that are new or changed since fernKam last read them, used to find duplicates and to recognise files moved or renamed outside fernKam. A quick look at each file's modified time says which; the others keep their fingerprint and are not read." },
+		{ key: 'thumbnails', label: 'Thumbnails', help: 'Remakes the cached thumbnails (4 sizes) of every photo, reading each original once. Not videos.' },
 		{ key: 'vectors', label: 'Search vectors', help: '' },
-		{ key: 'faces', label: 'Faces', help: 'Runs face detection again. Faces already found keep their names; new ones are added and matched to people. A face you deleted can come back. Skips RAW files and the prep folders (AA_RAW, AB_TO_SORT, AC_SORTED unless changed in .env).' },
+		{ key: 'faces', label: 'Faces', help: 'Finds faces in photos not scanned yet, matches them to people and confirms the sure ones. Tick the box below to scan every photo again: faces already found keep their names, and a face you deleted can come back. Skips RAW files and the prep folders (AA_RAW, AB_TO_SORT, AC_SORTED unless changed in .env).' },
 		{ key: 'crops', label: 'Face crops', help: "Re-cuts each face's small picture from the original file." },
 		{ key: 'matching', label: 'Face matching', whole: true, help: "Recomputes each person's face model from their confirmed faces, then confirms, suggests or ignores unconfirmed faces by similarity. Always the whole library." },
 		{ key: 'tags', label: 'Tag models', whole: true, help: 'Relearns every tag with enough approved photos from your Tag Review decisions and refreshes its suggestions. Also updates species status from GBIF (internet) and Camera tags. Always the whole library.' },
@@ -274,11 +272,12 @@
 	];
 	let rebuildFolder = $state('');
 	let rebuildPick = $state<string[]>([]);
+	let redoFaces = $state(false);
 	let rebuilding = $state(false);
 	let rebuildResult = $state<string | null>(null);
 	const vectorsHelp = $derived(
 		`Recomputes the vectors of ${index ? index.models.map(m => m.label).join(', ') : 'every model in use'}. ` +
-		'Used by Discover, similar photos, tag suggestions and Cull.');
+		'Used by picture search, similar photos, tag suggestions and Cull.');
 
 	async function runRebuild() {
 		const folder = rebuildFolder.trim();
@@ -287,7 +286,7 @@
 		rebuilding = true;
 		rebuildResult = null;
 		try {
-			const r = await api.sync.rebuild(rebuildPick, folder);
+			const r = await api.sync.rebuild(rebuildPick, folder, redoFaces);
 			rebuildResult = 'Rebuilding… progress is in the status bar.';
 			await pollBgTask(r.task_id, (msg) => { rebuildResult = msg; });
 		} catch (e) {
@@ -298,11 +297,59 @@
 		}
 	}
 
+	// ── Indexing threads: how many photos every job works on at once; saved, applies to jobs running now ──
+	let threadMax = $state(0);
+	let threadCount = $state<number | null>(null);
+	let threadNote = $state('');
+
+	async function saveThreads() {
+		if (!threadCount) return;
+		try {
+			const r = await api.sync.setIndexingThreads(threadCount);
+			threadCount = r.threads;
+			threadNote = `Saved: ${r.threads} of ${r.max}. Anything running now has switched.`;
+		} catch (e) {
+			threadNote = `Failed: ${e instanceof Error ? e.message : e}`;
+		}
+	}
+
 	onMount(() => {
 		loadStatus();
 		loadDbStats();
 		loadIndex();
+		api.sync.indexingThreads().then(t => { threadCount = t.threads; threadMax = t.max; }).catch(() => {});
 	});
+
+	// ── Danger zone: Reset Database (moved here from Home, away from Scan library) ──
+	let showResetModal = $state(false);
+	let resetConfirmText = $state('');
+	let resetting = $state(false);
+	let resetResult = $state<string | null>(null);
+
+	function openResetModal() {
+		resetConfirmText = '';
+		resetResult = null;
+		showResetModal = true;
+	}
+
+	async function resetDatabase() {
+		if (resetConfirmText !== 'DELETE') return;
+		resetting = true;
+		resetResult = null;
+		try {
+			const res = await fetch('/api/sync/reset-db', { method: 'POST' });
+			const data = await res.json();
+			if (data.ok) {
+				resetResult = `Done — cleared: ${data.tables_cleared.join(', ')}`;
+			} else {
+				resetResult = `Error: ${JSON.stringify(data)}`;
+			}
+		} catch (e) {
+			resetResult = `Failed: ${e}`;
+		} finally {
+			resetting = false;
+		}
+	}
 </script>
 
 <div class="p-8 max-w-6xl mx-auto">
@@ -311,16 +358,39 @@
 			<Wrench size={32} class="text-blue-400" />
 			Maintenance
 		</h1>
-		<p class="text-zinc-400">Rescan the library, sync data, and keep the database healthy</p>
+		<p class="text-zinc-400">Scan the library, sync data, and keep the database healthy</p>
 	</div>
 
-	<!-- Rescan Library -->
+	<!-- Indexing threads -->
+	<div class="bg-zinc-900 border border-zinc-800 rounded-xl p-6 mb-6">
+		<div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+			<div class="p-2 bg-sky-500/10 rounded-lg">
+				<Gauge size={20} class="text-sky-400" />
+			</div>
+			<h2 class="text-lg font-semibold text-zinc-100">Indexing threads</h2>
+			<input type="number" min="1" max={threadMax || undefined} bind:value={threadCount}
+				onchange={saveThreads} onkeydown={(e) => e.key === 'Enter' && saveThreads()}
+				disabled={!threadMax} aria-label="Indexing threads"
+				class="w-20 px-3 py-1.5 text-sm bg-zinc-950 border border-zinc-800 rounded-lg text-zinc-200 focus:outline-none focus:border-sky-500 disabled:opacity-50" />
+			<span class="text-sm text-zinc-500">of {threadMax || '…'}</span>
+		</div>
+		<p class="text-sm text-zinc-400 mt-3">
+			How many photos scanning, thumbnails, fingerprints, faces and search vectors work on at once. Saved, and
+			applied at once to a run in progress: use all of them overnight, a few while you play a game. They also
+			run below normal priority, so a game or fernKam's own window wins any core they both want.
+		</p>
+		{#if threadNote}
+			<div class="mt-2 text-xs {threadNote.startsWith('Failed') ? 'text-red-400' : 'text-emerald-400'}">{threadNote}</div>
+		{/if}
+	</div>
+
+	<!-- Scan library -->
 	<div class="bg-zinc-900 border border-zinc-800 rounded-xl p-6 mb-6">
 		<div class="flex items-center gap-3 mb-4">
 			<div class="p-2 bg-amber-500/10 rounded-lg">
 				<FolderSearch size={20} class="text-amber-400" />
 			</div>
-			<h2 class="text-lg font-semibold text-zinc-100">Rescan Library</h2>
+			<h2 class="text-lg font-semibold text-zinc-100">Scan library</h2>
 		</div>
 		<p class="text-sm text-zinc-400 mb-4">
 			Walks the full library folder and reconciles it with the database: imports new files, refreshes
@@ -334,7 +404,7 @@
 			{#if rescanning}
 				<Loader2 size={16} class="animate-spin" /> Scanning…
 			{:else}
-				<FolderSearch size={16} /> Rescan Library
+				<FolderSearch size={16} /> Scan library
 			{/if}
 		</button>
 		{#if rescanResult}
@@ -353,14 +423,14 @@
 			<h2 class="text-lg font-semibold text-zinc-100">Search index</h2>
 		</div>
 		<p class="text-sm text-zinc-400 mb-4">
-			What Discover, Tag Review and Cull compare pictures by, one set per model. Every scan indexes new
+			What picture search, Tag Review and Cull compare pictures by, one set per model. Every scan indexes new
 			and changed photos by itself; use this to fill gaps, or to redo a folder. To add a model, use
 			Tag Review › Models.
 		</p>
 		{#if index}
 			<div class="grid grid-cols-[auto_auto_auto] gap-x-6 gap-y-1 text-sm mb-4 w-fit">
 				{#each index.models as m (m.key)}
-					<span class="text-zinc-300">{m.label}{#if m.label === index.search_model} <span class="text-[11px] text-violet-400">Discover</span>{/if}</span>
+					<span class="text-zinc-300">{m.label}{#if m.label === index.search_model} <span class="text-[11px] text-violet-400">picture search</span>{/if}</span>
 					<span class="text-zinc-400 tabular-nums text-right">{m.indexed.toLocaleString()} indexed</span>
 					<span class="tabular-nums text-right {m.missing ? 'text-amber-400' : 'text-zinc-600'}">{m.missing.toLocaleString()} missing</span>
 				{/each}
@@ -412,6 +482,12 @@
 				</label>
 			{/each}
 		</div>
+		{#if rebuildPick.includes('faces')}
+			<label class="flex items-center gap-2 text-sm text-zinc-400 cursor-pointer w-fit mb-4">
+				<input type="checkbox" bind:checked={redoFaces} class="accent-emerald-500" />
+				Faces: scan photos again that were already scanned
+			</label>
+		{/if}
 		<div class="flex gap-2">
 			<button onclick={runRebuild} disabled={rebuilding || !rebuildPick.length}
 				class="px-4 py-2 rounded-lg bg-emerald-500 text-zinc-900 font-medium hover:bg-emerald-400 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2">
@@ -794,4 +870,68 @@
 			{/if}
 		</div>
 	</div>
+
+	<!-- Danger zone -->
+	<div class="mt-10 rounded-xl border border-red-900/50 p-6">
+		<h2 class="text-lg font-semibold text-red-400 mb-1">Danger zone</h2>
+		<p class="text-sm text-zinc-400 mb-4">Things that cannot be undone. Your files on disk are never touched by these.</p>
+		<div class="flex items-center justify-between gap-4 rounded-lg bg-zinc-900 border border-zinc-800 px-4 py-3">
+			<div>
+				<div class="text-sm font-medium text-zinc-100">Reset database</div>
+				<div class="text-xs text-zinc-400">Delete every record from every table: photos, faces, tags, cameras and logs.</div>
+			</div>
+			<button onclick={openResetModal}
+				class="shrink-0 px-3 py-1.5 rounded-lg border border-red-800 text-red-400 text-sm hover:bg-red-950/40 transition-colors flex items-center gap-1.5">
+				<Trash2 size={14} /> Reset database…
+			</button>
+		</div>
+	</div>
 </div>
+
+{#if showResetModal}
+	<div class="fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4">
+		<div class="bg-zinc-900 border border-red-900/60 rounded-xl p-6 w-full max-w-md">
+			<div class="flex items-center gap-3 mb-4">
+				<div class="p-2 bg-red-500/10 rounded-lg">
+					<Trash2 size={20} class="text-red-400" />
+				</div>
+				<h2 class="text-xl font-semibold text-red-400">Reset database</h2>
+			</div>
+
+			<p class="text-sm text-zinc-400 mb-2">
+				This will permanently delete <strong class="text-zinc-100">all photos, faces, tags, cameras, and logs</strong> from the database. The files on disk are untouched.
+			</p>
+			<p class="text-sm text-zinc-400 mb-4">Type <span class="font-mono font-bold text-red-400">DELETE</span> to confirm.</p>
+
+			<input
+				type="text"
+				bind:value={resetConfirmText}
+				placeholder="DELETE"
+				class="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-4 py-2 text-zinc-100 font-mono focus:outline-none focus:border-red-500 mb-4"
+			/>
+
+			{#if resetResult}
+				<div class="mb-4 p-3 rounded-lg {resetResult.startsWith('Done') ? 'bg-emerald-500/10 text-emerald-400' : 'bg-red-500/10 text-red-400'} text-sm">
+					{resetResult}
+				</div>
+			{/if}
+
+			<div class="flex gap-3 justify-end">
+				<button
+					onclick={() => { showResetModal = false; }}
+					disabled={resetting}
+					class="px-4 py-2 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition-colors disabled:opacity-50"
+				>
+					Cancel
+				</button>
+				<button
+					onclick={resetDatabase}
+					disabled={resetting || resetConfirmText !== 'DELETE'}
+					class="px-4 py-2 rounded-lg bg-red-600 text-white font-medium hover:bg-red-500 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+				>
+					{resetting ? 'Resetting…' : 'Reset database'}
+				</button>
+			</div>
+		</div>
+	</div>
+{/if}

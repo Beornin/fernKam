@@ -37,11 +37,14 @@ def load_photo_image(pid: int, album: str, fname: str, size: str = _THUMB_SIZE):
     Shared by CLIP and the extra Tag Review models (embed_index)."""
     import io
     from PIL import Image
-    from fernkam.thumbnails import generate_thumbnail_bytes, photo_disk_path, read_thumbnail_from_disk
+    from fernkam.thumbnails import (generate_thumbnail_bytes, photo_disk_path, read_thumbnail_from_disk,
+                                    write_thumbnail_to_disk)
 
     data = read_thumbnail_from_disk(pid, size)
     if data is None:
         data = generate_thumbnail_bytes(photo_disk_path(album, fname), size)
+        if data:   # kept: a video only gets "md" at import, and SigLIP 2's "lg" poster cost an ffmpeg run on every redo
+            write_thumbnail_to_disk(pid, size, data)
     if not data:
         return None
     try:
@@ -59,34 +62,16 @@ async def embed_rows(bdb, rows, on_progress=None, is_cancelled=None) -> tuple[in
     re-edited photos). Returns (embedded, skipped as unreadable). Commits per
     batch.
     """
-    from fernkam import clip_embed as ce
+    from fernkam import clip_embed as ce, embed_index
 
-    loop = asyncio.get_event_loop()
-    ok = skipped = 0
+    async def write(chunk, keep, vecs) -> None:
+        await bdb.execute(_sql(
+            "UPDATE photos SET embedding_v = CAST(:v AS vector), embedded_at = now() WHERE id = :pid"
+        ), [{"pid": chunk[i][0], "v": ce.to_pgvector(v)} for i, v in zip(keep, vecs)])
+        await bdb.commit()
 
-    for start in range(0, len(rows), _BATCH):
-        if is_cancelled and await is_cancelled():
-            break
-        chunk = rows[start:start + _BATCH]
-        imgs = await loop.run_in_executor(None, lambda c=chunk: [load_photo_image(r[0], r[1], r[2]) for r in c])
-        idx = [i for i, im in enumerate(imgs) if im is not None]
-        skipped += len(chunk) - len(idx)
-        if idx:
-            vecs = await loop.run_in_executor(None, ce.embed_images, [imgs[i] for i in idx])
-            params = [
-                {"pid": chunk[i][0], "v": ce.to_pgvector(v)}
-                for i, v in zip(idx, vecs) if v is not None
-            ]
-            if params:
-                await bdb.execute(_sql(
-                    "UPDATE photos SET embedding_v = CAST(:v AS vector),"
-                    " embedded_at = now() WHERE id = :pid"
-                ), params)
-                await bdb.commit()
-                ok += len(params)
-        if on_progress:
-            await on_progress(min(start + _BATCH, len(rows)), ok, skipped)
-    return ok, skipped
+    return await embed_index.embed_chunks(bdb, rows, _THUMB_SIZE, _BATCH, ce.preprocess_images,
+                                          ce.embed_batch, write, on_progress, is_cancelled)
 
 
 # Discover's text search. Measured 2026-12-16 on 15 searches with known answers (scene

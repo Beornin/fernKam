@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -25,9 +26,10 @@ router = APIRouter()
 
 def _sha256_file(path: str) -> Optional[str]:
     """Compute SHA-256 of a file; return None on any error."""
+    from fernkam import indexing
     try:
         h = hashlib.sha256()
-        with open(path, "rb") as fh:
+        with indexing.disk(path), open(path, "rb") as fh:
             for chunk in iter(lambda: fh.read(65536), b""):
                 h.update(chunk)
         return h.hexdigest()
@@ -54,17 +56,40 @@ def _dedup_tier(album_path: str) -> int:
 
 # ── background hash computation ───────────────────────────────────────────────
 
+def _changed(root: str, rows: list) -> list:
+    """Of these rows, the ones whose file has no fingerprint, or no longer has the modified time
+    fernKam recorded when it last read it. The rest are current: the scan and the metadata
+    refresh hash a file when its modified time moves, and so does a write-back."""
+    from fernkam.importers.filesystem import MTIME_SLACK_SECONDS
+
+    out = []
+    for r in rows:
+        try:
+            same = bool(r.sha256 and r.file_modified_at_sync and abs(
+                os.stat(Path(root) / r.album_path.lstrip("/") / r.filename).st_mtime
+                - r.file_modified_at_sync.timestamp()) <= MTIME_SLACK_SECONDS)
+        except OSError:
+            same = False
+        if not same:
+            out.append(r)
+    return out
+
+
 @router.post("/compute-hashes", response_model=dict)
 async def compute_missing_hashes(
     limit: int = Query(0, ge=0, description="Max photos to hash (0 = all)"),
     album_path: str = Query("", description="Only this folder and the folders in it"),
-    redo: bool = Query(False, description="Hash photos that already have one again"),
+    redo: bool = Query(False, description="Hash photos that already have one again, if their file changed"),
 ) -> dict:
-    """Background task: compute sha256 for photos where it is NULL (every photo with redo).
+    """Background task: compute sha256 for photos where it is NULL (with redo, also those whose
+    file changed since fernKam last read it).
 
     Returns a task_id immediately; poll /api/sync/tasks/<task_id> for progress.
     Typical throughput: 300–1000 files/s on SSD depending on file size.
     """
+    import time
+
+    from fernkam import indexing
     from fernkam.task_manager import task_manager
     from fernkam.db.session import async_session_factory as _factory
 
@@ -76,10 +101,11 @@ async def compute_missing_hashes(
     async def _run() -> None:
         done = 0
         errors = 0
+        skipped = 0
         try:
             async with _factory() as bg_db:
                 q = (
-                    select(Photo.id, Photo.album_path, Photo.filename)
+                    select(Photo.id, Photo.album_path, Photo.filename, Photo.sha256, Photo.file_modified_at_sync)
                     .where(Photo.status == 1)
                     .where(in_album(Photo.album_path, album_path))
                     .order_by(Photo.id)
@@ -89,37 +115,61 @@ async def compute_missing_hashes(
                 if limit:
                     q = q.limit(limit)
                 rows = (await bg_db.execute(q)).fetchall()
-                total = len(rows)
                 lib_root = get_settings().library_root
+                loop = asyncio.get_running_loop()
 
-                for i, (pid, album, fname) in enumerate(rows):
-                    full = str(Path(lib_root) / album.lstrip("/") / fname)
-                    digest = await asyncio.get_event_loop().run_in_executor(None, _sha256_file, full)
+                async def cancelled() -> bool:
+                    return bool((t := await task_manager.get_task(task_id)) and t.status == "cancelled")
+
+                if redo:   # reading every byte again is hours; a stat per file says which need it
+                    everything = len(rows)
+
+                    async def check(chunk: list) -> list:
+                        return await loop.run_in_executor(indexing.POOL, _changed, lib_root, chunk)
+
+                    async def checked(n: int) -> bool:
+                        await task_manager.update_task(
+                            task_id, message=f"Checking which of {everything:,} files changed… {n * 500:,}")
+                        return await cancelled()
+
+                    parts = await indexing.run_all([rows[i:i + 500] for i in range(0, everything, 500)], check, checked)
+                    if await cancelled():
+                        return
+                    rows = sorted((r for part in parts for r in part), key=lambda r: r.id)
+                    skipped = everything - len(rows)
+                total = len(rows)
+
+                last = time.monotonic()
+                for r in rows:
+                    full = str(Path(lib_root) / r.album_path.lstrip("/") / r.filename)
+                    digest = await loop.run_in_executor(indexing.POOL, _sha256_file, full)
                     if digest:
                         await bg_db.execute(
                             text("UPDATE photos SET sha256 = :h WHERE id = :id"),
-                            {"h": digest, "id": pid},
+                            {"h": digest, "id": r.id},
                         )
                         done += 1
                     else:
                         errors += 1
 
-                    if (i + 1) % 500 == 0:
+                    if time.monotonic() - last >= 2:   # a few big videos can take minutes
+                        last = time.monotonic()
                         await bg_db.commit()
                         await task_manager.update_task(
                             task_id,
                             message=f"Hashed {done}/{total} ({errors} errors)…",
                             progress={"done": done, "errors": errors, "total": total},
                         )
-                        if (t := await task_manager.get_task(task_id)) and t.status == "cancelled":
+                        if await cancelled():
                             break
 
                 await bg_db.commit()
                 await task_manager.update_task(
                     task_id,
                     status="completed",
-                    message=f"Done: {done} hashed, {errors} errors (of {total} total)",
-                    progress={"done": done, "errors": errors, "total": total},
+                    message=f"Done: {done} hashed, {errors} errors (of {total} total)"
+                            + (f"; {skipped:,} unchanged kept" if skipped else ""),
+                    progress={"done": done, "errors": errors, "total": total, "skipped": skipped},
                 )
         except Exception as exc:
             await task_manager.update_task(task_id, status="failed", message=str(exc))

@@ -3,7 +3,7 @@
 	import { onMount } from 'svelte';
 	import { api, type PersonOut, type FaceCluster, type FaceOut } from '$lib/api';
 	import {
-		ScanFace, Check, X, User, RefreshCw, Scan, AlertCircle, AlertTriangle,
+		ScanFace, Check, X, User, RefreshCw, Scan, AlertCircle,
 		Sparkles, UserPlus, EyeOff, ChevronLeft, ChevronRight, Search, HelpCircle, Eye, History, Undo2
 	} from '@lucide/svelte';
 	import PhotoLightbox from '$lib/components/PhotoLightbox.svelte';
@@ -56,8 +56,7 @@
 	async function pollFaceScan() {
 		if (!faceScanTaskId) return;
 		try {
-			const r = await api.sync.tasks();
-			const t = r.tasks.find(x => x.id === faceScanTaskId);
+			const t = await api.sync.task(faceScanTaskId);
 			if (!t) return;
 			faceScanMessage = t.message;
 			if (t.status === 'running') {
@@ -114,8 +113,7 @@
 			const { task_id } = await api.faces.autoConfirmAll();
 			while (true) {
 				await new Promise(r => setTimeout(r, 1500));
-				const { tasks } = await api.sync.tasks();
-				const task = tasks.find(t => t.id === task_id);
+				const task = await api.sync.task(task_id);
 				if (!task) break;
 				sweepMessage = task.message || '';
 				if (task.status === 'completed' || task.status === 'failed') break;
@@ -202,7 +200,7 @@
 	// ---------------------------------------------------------------------
 	// Candidate grid (per-person)
 	// ---------------------------------------------------------------------
-	interface Candidate { face_id: string; photo_id: number; status: string; score: number; conflict: boolean }
+	interface Candidate { face_id: string; photo_id: number; status: string; score: number }
 	let candidates = $state<Candidate[]>([]);
 	let loadingCandidates = $state(false);
 	let confidenceThreshold = $state(0.5);
@@ -211,7 +209,7 @@
 	let candidateActionBusy = $state(false);
 
 	let eligibleCandidates = $derived(
-		candidates.filter(c => c.score >= confidenceThreshold && !c.conflict && !excludedFaceIds.has(c.face_id))
+		candidates.filter(c => c.score >= confidenceThreshold && !excludedFaceIds.has(c.face_id))
 	);
 
 	async function loadCandidates() {
@@ -275,7 +273,10 @@
 			});
 			if (!res.ok && res.status !== 409) return;
 		} catch { return; }
-		candidates = candidates.filter(c => c.face_id !== faceId);
+		// One person, one face per photo (a twins tag may repeat): the rest of this photo's faces are not offered.
+		const photoId = candidates.find(c => c.face_id === faceId)?.photo_id;
+		const twins = /\btwins\b/i.test(selectedName);
+		candidates = candidates.filter(c => c.face_id !== faceId && (twins || c.photo_id !== photoId));
 		unassignedCount = Math.max(0, unassignedCount - 1);
 	}
 
@@ -479,8 +480,7 @@
 			const { task_id } = await api.faces.clustersAutoAssign({ min_score: autoAssignThresh });
 			const poll = setInterval(async () => {
 				try {
-					const { tasks } = await api.sync.tasks();
-					const t = tasks.find(t => t.id === task_id);
+					const t = await api.sync.task(task_id);
 					if (!t) return;
 					autoAssignMsg = t.message;
 					if (t.status === 'completed' || t.status === 'failed') {
@@ -510,8 +510,7 @@
 			const { task_id } = await api.faces.clustersRebuild({});
 			const poll = setInterval(async () => {
 				try {
-					const { tasks } = await api.sync.tasks();
-					const t = tasks.find(t => t.id === task_id);
+					const t = await api.sync.task(task_id);
 					if (!t) return;
 					rebuildMsg = t.message;
 					if (t.status === 'completed' || t.status === 'failed') {
@@ -545,10 +544,6 @@
 	function clusterKeydown(e: KeyboardEvent) {
 		const target = e.target as HTMLElement | null;
 		const isTyping = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
-		if (previewPhotoId !== null) {
-			if (e.key === 'Escape') previewPhotoId = null;
-			return;
-		}
 		if (pickerOpen) return; // PersonPicker handles its own Escape/Enter
 		if (isTyping) return;
 		if (!currentCluster) return;
@@ -565,9 +560,16 @@
 	// Shared: people list (for the header name lookup) + assign picker
 	// ---------------------------------------------------------------------
 	let people = $state<PersonOut[]>([]);
+	let selectedName = $derived(
+		sidebarPeople.find(p => p.person_id === selectedPersonId)?.person_name ?? people.find(p => p.id === selectedPersonId)?.name ?? ''
+	);
 	let pickerOpen = $state(false);
 
 	function handleKeydown(e: KeyboardEvent) {
+		if (previewPhotoId !== null) { // the photo viewer has the keys: A, D, I... must not act on a face behind it
+			if (e.key === 'Escape') previewPhotoId = null;
+			return;
+		}
 		if (selectedPersonId === 'unknown') clusterKeydown(e);
 		else if (typeof selectedPersonId === 'number') candidateKeydown(e);
 	}
@@ -783,8 +785,9 @@
 									<div class="relative group">
 										<button
 											onclick={() => toggleClusterFace(f.id)}
+											ondblclick={() => previewPhotoId = f.photo_id}
 											class="relative aspect-square w-full rounded-lg overflow-hidden border transition-all {isOut ? 'border-zinc-800 opacity-30' : 'border-zinc-700 hover:border-violet-500'}"
-											title={isOut ? 'Excluded — click to include' : 'Click to exclude from batch action'}
+											title="{isOut ? 'Excluded — click to include' : 'Click to exclude from batch action'} · double-click to open the photo"
 										>
 											<img src="/media/face/{f.id}?size=150" alt="Cluster face" class="w-full h-full object-cover" loading="lazy" />
 											{#if f.score !== undefined}
@@ -847,9 +850,9 @@
 						<div class="grid gap-3" style="grid-template-columns: repeat(auto-fill, minmax({$thumbSizeStore}px, 1fr))">
 							{#each autoConfirmedFaces as f (f.id)}
 								<div class="relative group rounded-lg overflow-hidden border border-zinc-800">
-									<div class="aspect-square bg-zinc-800">
+									<button ondblclick={() => previewPhotoId = f.photo_id} title="Double-click to open the photo" class="block w-full aspect-square bg-zinc-800">
 										<img src="/media/face/{f.id}?size=200" alt="Auto-confirmed face" class="w-full h-full object-cover" loading="lazy" />
-									</div>
+									</button>
 									{#if f.score !== null}
 										<div class="absolute top-1 left-1 text-[10px] font-semibold px-1.5 py-0.5 rounded {scoreBadgeClass(f.score)}">
 											{Math.round(f.score * 100)}%
@@ -880,7 +883,7 @@
 				<div class="p-5">
 					<div class="flex items-center gap-3 mb-2 flex-wrap">
 						<h2 class="text-sm font-semibold text-zinc-200">
-							{sidebarPeople.find(p => p.person_id === selectedPersonId)?.person_name ?? people.find(p => p.id === selectedPersonId)?.name ?? 'Person'}
+							{selectedName || 'Person'}
 						</h2>
 						<div class="flex items-center rounded-lg bg-zinc-800 p-0.5 text-xs">
 							<button onclick={() => selectPersonTab('candidates')}
@@ -926,26 +929,21 @@
 						{:else}
 							<div class="grid gap-3" style="grid-template-columns: repeat(auto-fill, minmax({$thumbSizeStore}px, 1fr))">
 								{#each candidates as c, i (c.face_id)}
-									{@const eligible = c.score >= confidenceThreshold && !c.conflict && !excludedFaceIds.has(c.face_id)}
+									{@const eligible = c.score >= confidenceThreshold && !excludedFaceIds.has(c.face_id)}
 									<div
 										class="relative group rounded-lg overflow-hidden border transition-all {i === focusedIndex ? 'border-emerald-400 ring-2 ring-emerald-400/40' : eligible ? 'border-emerald-700/40' : 'border-zinc-800'}"
 										onmouseenter={() => focusedIndex = i}
 										role="group"
 									>
-										<div class="aspect-square bg-zinc-800">
+										<button ondblclick={() => previewPhotoId = c.photo_id} title="Double-click to open the photo" class="block w-full aspect-square bg-zinc-800">
 											<img src="/media/face/{c.face_id}?size=200" alt="Face candidate" class="w-full h-full object-cover" loading="lazy" />
-										</div>
+										</button>
 										<div class="absolute top-1 left-1 text-[10px] font-semibold px-1.5 py-0.5 rounded {scoreBadgeClass(c.score)}">
 											{Math.round(c.score * 100)}%
 										</div>
-										{#if c.conflict}
-											<div class="absolute top-1 right-1 p-0.5 rounded bg-amber-900/80" title="Already confirmed for someone else in this photo">
-												<AlertTriangle size={10} class="text-amber-300" />
-											</div>
-										{/if}
 										<div class="absolute inset-x-0 bottom-0 flex bg-gradient-to-t from-black/80 to-transparent pt-4 transition-opacity {i === focusedIndex ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}">
-											<button onclick={() => confirmFace(c.face_id)} disabled={c.conflict}
-												class="flex-1 py-1.5 flex items-center justify-center text-emerald-400 hover:bg-emerald-500/20 disabled:opacity-30 disabled:cursor-not-allowed" title="Confirm">
+											<button onclick={() => confirmFace(c.face_id)}
+												class="flex-1 py-1.5 flex items-center justify-center text-emerald-400 hover:bg-emerald-500/20" title="Confirm">
 												<Check size={14} />
 											</button>
 											<button onclick={() => skipFace(c.face_id)}
@@ -958,7 +956,7 @@
 							</div>
 						{/if}
 					{:else}
-						<p class="text-[11px] text-zinc-500 mb-3">Click a face to review it close-up — reassign, mark unknown, or delete the tag.</p>
+						<p class="text-[11px] text-zinc-500 mb-3">Click a face to review it close-up — reassign, mark unknown, or delete the tag. Double-click the close-up to open the photo.</p>
 
 						{#if loadingConfirmed && confirmedFaces.length === 0}
 							<div class="flex items-center justify-center h-48 text-zinc-500">
@@ -1009,5 +1007,6 @@
 		startIndex={closeupStartIndex}
 		onClose={() => closeupStartIndex = null}
 		onMutate={onCloseupMutate}
+		onOpenPhoto={id => { closeupStartIndex = null; previewPhotoId = id; }}
 	/>
 {/if}

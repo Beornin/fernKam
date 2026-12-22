@@ -155,32 +155,40 @@ def _l2(a: np.ndarray) -> np.ndarray:
     return a / np.maximum(n, 1e-12)
 
 
-def embed_images(sources: Iterable) -> "list[Optional[np.ndarray]]":
-    """Embed PIL images or file paths. Returns one 512-d unit vector each.
-
-    Entries that cannot be decoded come back as None rather than raising, so one
-    corrupt file never aborts a batch of thousands.
-    """
+def preprocess_images(sources: Iterable) -> "tuple[Optional[np.ndarray], list[int]]":
+    """The CPU half of embed_images: the readable sources stacked as model input (None if none
+    were), and which of the sources they are. Safe on any thread, so it can run ahead of the GPU."""
     from PIL import Image
 
-    srcs = list(sources)
-    if not srcs:
-        return []
     batch, keep = [], []
-    for i, s in enumerate(srcs):
+    for i, s in enumerate(sources):
         try:
             img = s if hasattr(s, "mode") else Image.open(s)
             batch.append(_preprocess(img))
             keep.append(i)
         except Exception as exc:
             logger.debug("[clip] skip %s: %s", s, exc)
+    return (np.stack(batch) if batch else None), keep
+
+
+def embed_batch(x: np.ndarray, n: int = 0) -> np.ndarray:
+    """The GPU half: unit vectors for model input made by preprocess_images (n is unused here)."""
+    vecs = run_session(_get_vision(), None, {"pixel_values": x})[0]
+    return _l2(np.asarray(vecs, dtype=np.float32))
+
+
+def embed_images(sources: Iterable) -> "list[Optional[np.ndarray]]":
+    """Embed PIL images or file paths. Returns one 512-d unit vector each.
+
+    Entries that cannot be decoded come back as None rather than raising, so one
+    corrupt file never aborts a batch of thousands.
+    """
+    srcs = list(sources)
     out: list[Optional[np.ndarray]] = [None] * len(srcs)
-    if not batch:
-        return out
-    vecs = run_session(_get_vision(), None, {"pixel_values": np.stack(batch)})[0]
-    vecs = _l2(np.asarray(vecs, dtype=np.float32))
-    for slot, v in zip(keep, vecs):
-        out[slot] = v
+    x, keep = preprocess_images(srcs)
+    if x is not None:
+        for slot, v in zip(keep, embed_batch(x)):
+            out[slot] = v
     return out
 
 

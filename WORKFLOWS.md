@@ -83,7 +83,7 @@ removed.
 ## Edit tags, rating, colour label, title, caption, date
 
 **User action:** lightbox, right panel, batch edit bar, keyboard shortcuts (`1`–`5`, `0`, `X`),
-Cull mode, *Discover → apply suggested tags*, *Date Inference → apply*.
+Cull mode, *Picture search → apply suggested tags*, *Date Inference → apply*.
 
 **What happens:** updates the catalogue and sets `file_sync_dirty` on the photo. Renaming,
 moving or deleting a tag, or removing it from all photos, flags every affected photo the same
@@ -245,7 +245,7 @@ another: photos, approvals and child tags move over (children with the same name
   suggestions you accepted (the real accuracy). **Learn all tags** retrains every tag in the
   background, which also finds suggestions among newly imported photos.
 
-Suggestions need photos in the search index (Discover). The model's suggestions stay
+Suggestions need photos in the search index (Picture search). The model's suggestions stay
 suggestions until you accept them.
 
 **More image models** (Tag Review → **Models**). Beside CLIP you can add:
@@ -292,9 +292,9 @@ The best 60 appear under Suggestions marked *name*. Approve 8 and the tag starts
 
 ---
 
-## Semantic indexing and Discover
+## Semantic indexing and picture search
 
-**User action:** Discover → index the library; then search by description, *Find visually
+**User action:** Picture search → index the library; then search by description, *Find visually
 similar*, or review suggested tags.
 
 **What happens:** computes a CLIP embedding for each photo from its 480 px thumbnail (not the

@@ -15,7 +15,7 @@ from fernkam.api.deps import DB
 from fernkam.api.schemas import FaceOut, FaceUpdate
 from fernkam.db.models.photos import Face, Photo, Tag
 
-from ._helpers import _already_confirmed_in_photo, _make_face_out, _relearn_person_bg, is_twins
+from ._helpers import _already_confirmed_in_photo, _make_face_out, _relearn_person_bg, drop_clashing_suggestions, is_twins
 
 router = APIRouter()
 
@@ -119,6 +119,8 @@ async def batch_assign_faces(
     )).fetchall()]
     if photo_ids:
         await db.execute(update(Photo).where(in_ids(Photo.id, photo_ids)).values(file_sync_dirty=True))
+        if status == "confirmed" and person_tag_id:
+            await drop_clashing_suggestions(db, photo_ids)
         await db.commit()
         auto_write.queue(photo_ids)   # a large review batch is left to DB → Files
 
@@ -193,6 +195,8 @@ async def update_face(face_id: UUID, payload: FaceUpdate, db: DB) -> FaceOut:
         raise HTTPException(404)
 
     await db.execute(update(Photo).where(Photo.id == row.photo_id).values(file_sync_dirty=True))
+    if updates.get("status") == "confirmed" and row.person_tag_id:
+        await drop_clashing_suggestions(db, [row.photo_id])
     await db.commit()
     auto_write.queue([row.photo_id])
 

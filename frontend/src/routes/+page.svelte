@@ -1,22 +1,23 @@
 <script lang="ts">
 	import { ask } from '$lib/dialog.svelte';
-	import { Download, RefreshCw, ArrowRight, Database, HardDrive, Activity, Trash2, Save, RotateCcw, Workflow, FileSearch } from '@lucide/svelte';
+	import { Download, RefreshCw, Save, RotateCcw, FileSearch, FolderInput, Tags, ScanFace, FileDiff, Star, Database, Workflow, Loader2 } from '@lucide/svelte';
+	import { onMount } from 'svelte';
 	import { api } from '$lib/api';
+	import { waitingStore, refreshWaiting } from '$lib/waiting';
+	import { getThumbSize } from '$lib/thumbUtils';
 
 	let showImportModal = $state(false);
 	let importPath = $state('');
 	let importing = $state(false);
 	let importResult = $state<string | null>(null);
-	let quickScanning = $state(false);
-	let quickScanResult = $state<string | null>(null);
-	let showResetModal = $state(false);
-	let resetConfirmText = $state('');
-	let resetting = $state(false);
-	let resetResult = $state<string | null>(null);
+	let scanning = $state(false);
+	let scanResult = $state<string | null>(null);
 
 	// Refresh metadata state
 	let refreshingMeta = $state(false);
 	let refreshMetaResult = $state<string | null>(null);
+
+	onMount(() => refreshWaiting(true));
 
 	async function refreshAllMetadata() {
 		refreshingMeta = true;
@@ -63,16 +64,17 @@
 		}
 	}
 
-	async function quickScan() {
-		quickScanning = true;
-		quickScanResult = null;
+	// The same call as Maintenance's "Scan library".
+	async function scanLibrary() {
+		scanning = true;
+		scanResult = null;
 		try {
 			await api.sync.scanLibrary();
-			quickScanResult = `Scan started in background. Check the Tasks page for progress.`;
+			scanResult = `Scan started in background. Check the Tasks page for progress.`;
 		} catch (e) {
-			quickScanResult = `Scan failed: ${e}`;
+			scanResult = `Scan failed: ${e}`;
 		} finally {
-			quickScanning = false;
+			scanning = false;
 		}
 	}
 
@@ -88,12 +90,6 @@
 		}
 		importResult = null;
 		showImportModal = true;
-	}
-
-	function openResetModal() {
-		resetConfirmText = '';
-		resetResult = null;
-		showResetModal = true;
 	}
 
 	async function openBackupModal() {
@@ -125,6 +121,7 @@
 				const r2 = await fetch('/api/backup/list');
 				const d2 = await r2.json();
 				backups = d2.backups || [];
+				refreshWaiting(true);
 			}
 		} catch (e) {
 			backupResult = `Backup failed: ${e}`;
@@ -152,154 +149,87 @@
 		}
 	}
 
-	async function resetDatabase() {
-		if (resetConfirmText !== 'DELETE') return;
-		resetting = true;
-		resetResult = null;
-		try {
-			const res = await fetch('/api/sync/reset-db', { method: 'POST' });
-			const data = await res.json();
-			if (data.ok) {
-				resetResult = `Done — cleared: ${data.tables_cleared.join(', ')}`;
-			} else {
-				resetResult = `Error: ${JSON.stringify(data)}`;
-			}
-		} catch (e) {
-			resetResult = `Failed: ${e}`;
-		} finally {
-			resetting = false;
-		}
+	const w = $derived($waitingStore);
+	const plural = (x: number, one: string) => `${x.toLocaleString()} ${one}${x === 1 ? '' : 's'}`;
+	const nothingWaiting = $derived(!!w && !w.shoots && !w.todo && !w.unverified && !w.suggestions && !w.faces && !w.outside);
+	function ago(date: string): string {
+		const days = Math.round((Date.now() - new Date(`${date}T12:00`).getTime()) / 864e5);
+		return days <= 0 ? 'today' : days === 1 ? 'yesterday' : `${days} days ago`;
 	}
 </script>
 
-<div class="p-8 max-w-6xl mx-auto">
-	<div class="mb-8">
-		<h1 class="text-3xl font-bold text-zinc-100 mb-2 flex items-center gap-3">
-			<Activity size={32} class="text-emerald-400" />
-			fernKam
-		</h1>
-		<p class="text-zinc-400">Manage your photo library</p>
+{#snippet queue(Icon: typeof Tags, title: string, detail: string, href: string, button: string, accent = false)}
+	<div class="flex items-center gap-3 px-4 py-3 border-b border-zinc-800 last:border-b-0">
+		<Icon size={18} class="shrink-0 {accent ? 'text-amber-400' : 'text-zinc-400'}" />
+		<div class="flex-1 min-w-0">
+			<div class="text-sm text-zinc-100">{title}</div>
+			<div class="text-xs text-zinc-400">{detail}</div>
+		</div>
+		<a {href} class="shrink-0 text-xs px-3 py-1.5 rounded-lg transition-colors {accent ? 'bg-amber-600 text-white hover:bg-amber-500' : 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700'}">{button}</a>
+	</div>
+{/snippet}
+
+<div class="p-8 max-w-5xl mx-auto">
+	<h1 class="text-2xl font-semibold text-zinc-100 mb-5">Waiting for you</h1>
+
+	<div class="flex flex-col lg:flex-row gap-6 items-start">
+		<!-- What needs you, most useful first -->
+		<div class="w-full lg:flex-1 min-w-0 bg-zinc-900 border border-zinc-800 rounded-xl overflow-hidden">
+			{#if !w}
+				<div class="px-4 py-6 text-sm text-zinc-400 flex items-center gap-2"><Loader2 size={14} class="animate-spin" /> Counting what is waiting…</div>
+			{:else if nothingWaiting}
+				<div class="px-4 py-6 text-sm text-zinc-300">Nothing is waiting. No shoots to file, nothing to verify, no faces to review.</div>
+			{:else}
+				{#if w.shoots}{@render queue(FolderInput, 'File shoots', `${plural(w.shoots, 'shoot')}, ${plural(w.shots, 'shot')} waiting to be filed`, '/file-shoots', 'File shoots', true)}{/if}
+				{#if w.todo}{@render queue(Star, 'To do', `${plural(w.todo, 'photo')} marked to come back to`, `/photos?tab=tags&tag_id=${w.todo_tag_id}`, 'Open')}{/if}
+				{#if w.unverified || w.suggestions}{@render queue(Tags, 'Tag review', `${plural(w.unverified, 'tag')} to verify, ${plural(w.suggestions, 'suggestion')}`, '/tag-review', 'Review tags')}{/if}
+				{#if w.faces}{@render queue(ScanFace, 'Face review', `${plural(w.faces, 'face')} to review`, '/review', 'Review faces')}{/if}
+				{#if w.outside}{@render queue(FileDiff, 'Changed outside fernKam', `${plural(w.outside, 'photo')} picked up`, '/outside-changes', 'See changes')}{/if}
+			{/if}
+		</div>
+
+		<!-- The library itself -->
+		<div class="w-full lg:w-72 shrink-0 bg-zinc-900 border border-zinc-800 rounded-xl p-5">
+			<div class="text-xs text-zinc-400">Library</div>
+			<div class="text-2xl font-semibold text-zinc-100">{w ? plural(w.photos, 'photo') : '…'}</div>
+			<div class="text-xs text-zinc-400 mt-1">
+				{#if w?.last_backup}Last backup {ago(w.last_backup.date)}{:else if w}No backup yet{/if}
+			</div>
+			<div class="grid grid-cols-2 gap-2 mt-4">
+				<button onclick={openImport} class="flex items-center justify-center gap-1.5 text-xs px-2 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition-colors"
+					title="Scan a folder inside the library and import its new photos"><Download size={13} /> Import</button>
+				<button onclick={scanLibrary} disabled={scanning} class="flex items-center justify-center gap-1.5 text-xs px-2 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition-colors disabled:opacity-50"
+					title="Look through the whole library for new, moved and changed files"><RefreshCw size={13} class={scanning ? 'animate-spin' : ''} /> Scan library</button>
+				<button onclick={openBackupModal} class="flex items-center justify-center gap-1.5 text-xs px-2 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition-colors"
+					title="Create or restore a database backup"><Save size={13} /> Back up</button>
+				<button onclick={refreshAllMetadata} disabled={refreshingMeta} class="flex items-center justify-center gap-1.5 text-xs px-2 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition-colors disabled:opacity-50"
+					title="Re-read EXIF, GPS, camera and dates from every file"><FileSearch size={13} class={refreshingMeta ? 'animate-pulse' : ''} /> Re-read files</button>
+			</div>
+			{#if scanResult}<div class="mt-3 text-xs {scanResult.startsWith('Scan failed') ? 'text-red-400' : 'text-emerald-400'}">{scanResult}</div>{/if}
+			{#if refreshMetaResult}<div class="mt-3 text-xs {refreshMetaResult.startsWith('Failed') ? 'text-red-400' : 'text-sky-400'}">{refreshMetaResult}</div>{/if}
+			<div class="flex gap-4 mt-4 pt-3 border-t border-zinc-800 text-xs">
+				<a href="/maintenance" class="flex items-center gap-1 text-zinc-300 hover:text-amber-300"><Database size={12} /> Maintenance</a>
+				<a href="/workflows" class="flex items-center gap-1 text-zinc-300 hover:text-amber-300"><Workflow size={12} /> Workflows</a>
+			</div>
+		</div>
 	</div>
 
-	<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-		<!-- Import Workflow -->
-		<button
-			onclick={openImport}
-			class="bg-zinc-900 border border-zinc-800 rounded-xl p-6 text-left hover:border-emerald-500/50 hover:bg-zinc-800/50 transition-all group"
-		>
-			<div class="flex items-start justify-between mb-4">
-				<div class="p-3 bg-emerald-500/10 rounded-lg">
-					<Download size={24} class="text-emerald-400" />
-				</div>
-				<ArrowRight size={20} class="text-zinc-600 group-hover:text-emerald-400 transition-colors" />
-			</div>
-			<h2 class="text-lg font-semibold text-zinc-100 mb-1">Import Photos</h2>
-			<p class="text-sm text-zinc-400">Scan library and import new photos</p>
-		</button>
-
-		<!-- Sync Data -->
-		<a
-			href="/maintenance"
-			class="bg-zinc-900 border border-zinc-800 rounded-xl p-6 text-left hover:border-emerald-500/50 hover:bg-zinc-800/50 transition-all group block"
-		>
-			<div class="flex items-start justify-between mb-4">
-				<div class="p-3 bg-blue-500/10 rounded-lg">
-					<Database size={24} class="text-blue-400" />
-				</div>
-				<ArrowRight size={20} class="text-zinc-600 group-hover:text-emerald-400 transition-colors" />
-			</div>
-			<h2 class="text-lg font-semibold text-zinc-100 mb-1">Maintenance</h2>
-			<p class="text-sm text-zinc-400">Rescan library, sync files, optimize the database</p>
-		</a>
-
-		<!-- Quick Scan -->
-		<button
-			onclick={quickScan}
-			disabled={quickScanning}
-			class="bg-zinc-900 border border-zinc-800 rounded-xl p-6 text-left hover:border-emerald-500/50 hover:bg-zinc-800/50 transition-all group disabled:opacity-50 disabled:cursor-not-allowed"
-		>
-			<div class="flex items-start justify-between mb-4">
-				<div class="p-3 bg-orange-500/10 rounded-lg">
-					<RefreshCw size={24} class="text-orange-400 {quickScanning ? 'animate-spin' : ''}" />
-				</div>
-				<ArrowRight size={20} class="text-zinc-600 group-hover:text-emerald-400 transition-colors" />
-			</div>
-			<h2 class="text-lg font-semibold text-zinc-100 mb-1">Quick Scan</h2>
-			<p class="text-sm text-zinc-400">Scan entire library for changes</p>
-			{#if quickScanResult}
-				<div class="mt-3 text-xs {quickScanResult.startsWith('Error') ? 'text-red-400' : 'text-emerald-400'}">
-					{quickScanResult}
-				</div>
-			{/if}
-		</button>
-
-		<!-- Backup Database -->
-		<button
-			onclick={openBackupModal}
-			class="bg-zinc-900 border border-zinc-800 rounded-xl p-6 text-left hover:border-amber-500/50 hover:bg-zinc-800/50 transition-all group"
-		>
-			<div class="flex items-start justify-between mb-4">
-				<div class="p-3 bg-amber-500/10 rounded-lg">
-					<Save size={24} class="text-amber-400" />
-				</div>
-				<ArrowRight size={20} class="text-zinc-600 group-hover:text-amber-400 transition-colors" />
-			</div>
-			<h2 class="text-lg font-semibold text-zinc-100 mb-1">Backup Database</h2>
-			<p class="text-sm text-zinc-400">Create or restore a pg_dump backup</p>
-		</button>
-
-		<!-- Workflows -->
-		<a
-			href="/workflows"
-			class="bg-zinc-900 border border-zinc-800 rounded-xl p-6 text-left hover:border-violet-500/50 hover:bg-zinc-800/50 transition-all group block"
-		>
-			<div class="flex items-start justify-between mb-4">
-				<div class="p-3 bg-violet-500/10 rounded-lg">
-					<Workflow size={24} class="text-violet-400" />
-				</div>
-				<ArrowRight size={20} class="text-zinc-600 group-hover:text-violet-400 transition-colors" />
-			</div>
-			<h2 class="text-lg font-semibold text-zinc-100 mb-1">Workflows</h2>
-			<p class="text-sm text-zinc-400">Run file-system workflows (sort, clean RAW)</p>
-		</a>
-
-		<!-- Refresh All Metadata -->
-		<button
-			onclick={refreshAllMetadata}
-			disabled={refreshingMeta}
-			class="bg-zinc-900 border border-zinc-800 rounded-xl p-6 text-left hover:border-sky-500/50 hover:bg-zinc-800/50 transition-all group disabled:opacity-50 disabled:cursor-not-allowed"
-		>
-			<div class="flex items-start justify-between mb-4">
-				<div class="p-3 bg-sky-500/10 rounded-lg">
-					<FileSearch size={24} class="text-sky-400 {refreshingMeta ? 'animate-pulse' : ''}" />
-				</div>
-				<ArrowRight size={20} class="text-zinc-600 group-hover:text-sky-400 transition-colors" />
-			</div>
-			<h2 class="text-lg font-semibold text-zinc-100 mb-1">Refresh All Metadata</h2>
-			<p class="text-sm text-zinc-400">Re-read full EXIF, GPS, camera, dates from all files</p>
-			{#if refreshMetaResult}
-				<div class="mt-3 text-xs {refreshMetaResult.startsWith('Failed') ? 'text-red-400' : 'text-sky-400'}">
-					{refreshMetaResult}
-				</div>
-			{/if}
-		</button>
-
-		<!-- Reset Database -->
-		<button
-			onclick={openResetModal}
-			class="bg-zinc-900 border border-red-900/40 rounded-xl p-6 text-left hover:border-red-500/60 hover:bg-red-950/20 transition-all group"
-		>
-			<div class="flex items-start justify-between mb-4">
-				<div class="p-3 bg-red-500/10 rounded-lg">
-					<Trash2 size={24} class="text-red-400" />
-				</div>
-				<ArrowRight size={20} class="text-zinc-600 group-hover:text-red-400 transition-colors" />
-			</div>
-			<h2 class="text-lg font-semibold text-zinc-100 mb-1">Reset Database</h2>
-			<p class="text-sm text-zinc-500">Delete all records from all tables. Irreversible.</p>
-		</button>
-
-	</div>
+	{#if w?.latest_shoots.length}
+		<h2 class="text-sm text-zinc-300 mt-8 mb-2">Newest shoots waiting to be filed</h2>
+		<div class="grid grid-cols-3 sm:grid-cols-6 gap-2">
+			{#each w.latest_shoots as s (s.shoot)}
+				<a href="/file-shoots" class="group block rounded-lg overflow-hidden bg-zinc-900 border border-zinc-800 hover:border-amber-500/60 transition-colors" title={s.shoot}>
+					{#if s.cover}
+						<img src="/media/thumbnail/{s.cover}?size={getThumbSize(180)}" alt="" class="w-full aspect-[4/3] object-cover" loading="lazy" />
+					{/if}
+					<div class="px-2 py-1.5">
+						<div class="text-[11px] text-zinc-200 truncate">{s.date ?? s.shoot.split('/').pop()}</div>
+						<div class="text-[11px] text-zinc-400">{plural(s.shots, 'shot')}</div>
+					</div>
+				</a>
+			{/each}
+		</div>
+	{/if}
 </div>
 
 <!-- Backup Modal -->
@@ -367,54 +297,6 @@
 						{/each}
 					</div>
 				{/if}
-			</div>
-		</div>
-	</div>
-{/if}
-
-{#if showResetModal}
-	<div class="fixed inset-0 bg-black/80 flex items-center justify-center z-50 p-4">
-		<div class="bg-zinc-900 border border-red-900/60 rounded-xl p-6 w-full max-w-md">
-			<div class="flex items-center gap-3 mb-4">
-				<div class="p-2 bg-red-500/10 rounded-lg">
-					<Trash2 size={20} class="text-red-400" />
-				</div>
-				<h2 class="text-xl font-semibold text-red-400">Reset Database</h2>
-			</div>
-
-			<p class="text-sm text-zinc-400 mb-2">
-				This will permanently delete <strong class="text-zinc-100">all photos, faces, tags, cameras, and logs</strong> from the database. The files on disk are untouched.
-			</p>
-			<p class="text-sm text-zinc-500 mb-4">Type <span class="font-mono font-bold text-red-400">DELETE</span> to confirm.</p>
-
-			<input
-				type="text"
-				bind:value={resetConfirmText}
-				placeholder="DELETE"
-				class="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-4 py-2 text-zinc-100 font-mono focus:outline-none focus:border-red-500 mb-4"
-			/>
-
-			{#if resetResult}
-				<div class="mb-4 p-3 rounded-lg {resetResult.startsWith('Done') ? 'bg-emerald-500/10 text-emerald-400' : 'bg-red-500/10 text-red-400'} text-sm">
-					{resetResult}
-				</div>
-			{/if}
-
-			<div class="flex gap-3 justify-end">
-				<button
-					onclick={() => { showResetModal = false; }}
-					disabled={resetting}
-					class="px-4 py-2 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition-colors disabled:opacity-50"
-				>
-					Cancel
-				</button>
-				<button
-					onclick={resetDatabase}
-					disabled={resetting || resetConfirmText !== 'DELETE'}
-					class="px-4 py-2 rounded-lg bg-red-600 text-white font-medium hover:bg-red-500 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-				>
-					{resetting ? 'Resetting…' : 'Reset Database'}
-				</button>
 			</div>
 		</div>
 	</div>
