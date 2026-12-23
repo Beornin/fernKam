@@ -4,7 +4,8 @@
 	import { api, type PersonOut, type FaceCluster, type FaceOut } from '$lib/api';
 	import {
 		ScanFace, Check, X, User, RefreshCw, Scan, AlertCircle,
-		Sparkles, UserPlus, EyeOff, ChevronLeft, ChevronRight, Search, HelpCircle, Eye, History, Undo2
+		Sparkles, UserPlus, EyeOff, ChevronLeft, ChevronRight, Search, HelpCircle, Eye, History, Undo2,
+		Image as ImageIcon
 	} from '@lucide/svelte';
 	import PhotoLightbox from '$lib/components/PhotoLightbox.svelte';
 	import PersonPicker from '$lib/components/PersonPicker.svelte';
@@ -204,9 +205,18 @@
 	// Candidate grid (per-person)
 	// ---------------------------------------------------------------------
 	interface Candidate { face_id: string; photo_id: number; status: string; score: number }
+	// "Ignored" sits in the sidebar like a person (the server's id 0): its grid holds faces that look
+	// like ones you ignored, and confirming there ignores them.
+	const IGNORED = 0;
+	const saveAs = (personId: number) => personId === IGNORED
+		? { person_tag_id: null, status: 'ignored' }
+		: { person_tag_id: personId, status: 'confirmed' };
 	let candidates = $state<Candidate[]>([]);
 	let loadingCandidates = $state(false);
 	let confidenceThreshold = $state(0.5);
+	// Ignored has its own level: all its suggestions are below the auto threshold (above it, faces are ignored already)
+	let ignoredThreshold = $state(0.5);
+	let threshold = $derived(selectedPersonId === IGNORED ? ignoredThreshold : confidenceThreshold);
 	let excludedFaceIds = $state<Set<string>>(new Set());
 	let focusedIndex = $state(0);
 	let candidateActionBusy = $state(false);
@@ -220,7 +230,7 @@
 	let pickedIds = $derived(pickedFaces.map(c => c.face_id));
 
 	let eligibleCandidates = $derived(
-		candidates.filter(c => c.score >= confidenceThreshold && !excludedFaceIds.has(c.face_id))
+		candidates.filter(c => c.score >= threshold && !excludedFaceIds.has(c.face_id))
 	);
 
 	// The server lists the faces suggested for this person first (the number beside their name), then the
@@ -252,6 +262,7 @@
 			const shown = new Set(kept.map(c => c.face_id));
 			const all = [...kept, ...fresh.filter(c => !shown.has(c.face_id))];
 			candidates = [...all.filter(c => c.status === 'suggested'), ...all.filter(c => c.status !== 'suggested')];
+			if (person === IGNORED) loadSidebar();   // learning what you ignored may have suggested more
 		} catch (e) {
 			notify(`Could not refresh the matches: ${e}`);
 		} finally {
@@ -292,7 +303,8 @@
 		if (typeof selectedPersonId !== 'number') return;
 		loadingConfirmed = true;
 		try {
-			const batch = await api.faces.list({ person_tag_id: selectedPersonId, status: 'confirmed', limit: CONFIRMED_PAGE, offset: newOffset });
+			const whose = selectedPersonId === IGNORED ? { status: 'ignored' } : { person_tag_id: selectedPersonId, status: 'confirmed' };
+			const batch = await api.faces.list({ ...whose, limit: CONFIRMED_PAGE, offset: newOffset });
 			confirmedFaces = newOffset === 0 ? batch : [...confirmedFaces, ...batch];
 			confirmedOffset = newOffset;
 			confirmedHasMore = batch.length === CONFIRMED_PAGE;
@@ -320,13 +332,14 @@
 		try {
 			const res = await fetch(`/api/faces/${faceId}`, {
 				method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ person_tag_id: selectedPersonId, status: 'confirmed' }),
+				body: JSON.stringify(saveAs(selectedPersonId)),
 			});
 			if (!res.ok && res.status !== 409) return;
 		} catch { return; }
-		// One person, one face per photo (a twins tag may repeat): the rest of this photo's faces are not offered.
+		// One person, one face per photo (a twins tag may repeat, and any number of faces can be Ignored):
+		// the rest of this photo's faces are not offered.
 		const photoId = candidates.find(c => c.face_id === faceId)?.photo_id;
-		const twins = /\btwins\b/i.test(selectedName);
+		const twins = selectedPersonId === IGNORED || /\btwins\b/i.test(selectedName);
 		candidates = candidates.filter(c => c.face_id !== faceId && (twins || c.photo_id !== photoId));
 		unassignedCount = Math.max(0, unassignedCount - 1);
 		await afterSave();
@@ -368,17 +381,17 @@
 		}
 	}
 
-	// Confirm several as one person, one face per photo (a twins tag may repeat). They come best match
-	// first; a second face from the same photo is left as it is, not marked ignored.
+	// Confirm several as one person, one face per photo (a twins tag may repeat, and any number can be
+	// Ignored). They come best match first; a second face from the same photo is left as it is, not marked ignored.
 	async function assignFaces(faces: Candidate[], personId: number) {
 		if (!faces.length || candidateActionBusy) return;
 		const own = personId === selectedPersonId;
-		const twins = /\btwins\b/i.test(own ? selectedName : people.find(p => p.id === personId)?.name ?? '');
+		const twins = personId === IGNORED || /\btwins\b/i.test(own ? selectedName : people.find(p => p.id === personId)?.name ?? '');
 		const photos = new Set<number>();
 		const ids = faces.filter(c => twins || (!photos.has(c.photo_id) && photos.add(c.photo_id))).map(c => c.face_id);
 		candidateActionBusy = true;
 		try {
-			const res = await api.faces.batchAssign({ face_ids: ids, person_tag_id: personId, status: 'confirmed' });
+			const res = await api.faces.batchAssign({ face_ids: ids, ...saveAs(personId) });
 			if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
 			reviewed(ids);
 			// confirmed for this grid's person: the other faces in those photos are no longer offered
@@ -448,6 +461,15 @@
 	let deselected = $state<Set<string>>(new Set());
 	const excluding = { get: () => deselected, set: (next: Set<string>) => { deselected = next; } };
 	let previewPhotoId = $state<number | null>(null);
+
+	// Tiles show the cropped face, or with "Whole photo" on, the picture with a box on the face.
+	const WHOLE_KEY = 'fernkam-review-whole-photo';
+	let wholePhoto = $state(typeof localStorage !== 'undefined' && localStorage.getItem(WHOLE_KEY) === '1');
+	const tileSize = $derived(wholePhoto ? Math.round($thumbSizeStore * 1.5) : $thumbSizeStore);
+	function toggleWholePhoto() {
+		wholePhoto = !wholePhoto;
+		localStorage.setItem(WHOLE_KEY, wholePhoto ? '1' : '0');
+	}
 
 	let rebuilding = $state(false);
 	let rebuildMsg = $state('');
@@ -652,15 +674,15 @@
 	// ---------------------------------------------------------------------
 	let people = $state<PersonOut[]>([]);
 	let selectedName = $derived(
-		sidebarPeople.find(p => p.person_id === selectedPersonId)?.person_name ?? people.find(p => p.id === selectedPersonId)?.name ?? ''
+		selectedPersonId === IGNORED ? 'Ignored'
+			: sidebarPeople.find(p => p.person_id === selectedPersonId)?.person_name ?? people.find(p => p.id === selectedPersonId)?.name ?? ''
 	);
 	let pickerOpen = $state(false);
 
 	function handleKeydown(e: KeyboardEvent) {
-		if (previewPhotoId !== null) { // the photo viewer has the keys: A, D, I... must not act on a face behind it
-			if (e.key === 'Escape') previewPhotoId = null;
-			return;
-		}
+		// The photo viewer has the keys (Esc included: its close refreshes the grid): A, D, I... must not act
+		// on a face behind it
+		if (previewPhotoId !== null) return;
 		// The person picker or a confirm pop-up has the keys: Enter there must not confirm faces too
 		if (e.defaultPrevented || pickerOpen || document.querySelector('[role="alertdialog"]')) return;
 		if (e.key === 'Escape') picked = new Set();
@@ -707,6 +729,11 @@
 	<PhotoLightbox photoId={previewPhotoId} onClose={() => { previewPhotoId = null; afterSave(); }} />
 {/if}
 
+{#snippet tileImage(id: string, size: number, alt: string)}
+	<img src="/media/face/{id}{wholePhoto ? '/context' : `?size=${size}`}" {alt}
+		class="w-full h-full {wholePhoto ? 'object-contain' : 'object-cover'}" loading="lazy" draggable="false" />
+{/snippet}
+
 <div class="flex flex-col h-full bg-zinc-950">
 	<!-- Header -->
 	<div class="shrink-0 px-5 py-3 border-b border-zinc-800 bg-zinc-900/50 flex items-center gap-3 flex-wrap">
@@ -719,6 +746,10 @@
 			</span>
 		{/if}
 		<div class="ml-auto flex items-center gap-2">
+			<button onclick={toggleWholePhoto} aria-pressed={wholePhoto} title="Show each face in its whole photo, with a box around it"
+				class="text-xs px-3 py-1.5 rounded flex items-center gap-1 {wholePhoto ? 'bg-sky-600 hover:bg-sky-500 text-white' : 'bg-zinc-700 hover:bg-zinc-600 text-zinc-300'}">
+				<ImageIcon size={12} /> Whole photo
+			</button>
 			{#if faceScanRunning}
 				<button onclick={cancelFaceScan} class="text-xs px-3 py-1.5 rounded bg-zinc-800 hover:bg-red-700 text-zinc-300 hover:text-white flex items-center gap-1" title={faceScanMessage}>
 					<X size={12} /> Cancel scan
@@ -781,7 +812,9 @@
 							onclick={() => selectPerson(p.person_id)}
 							class="w-full text-left flex items-center gap-2 px-3 py-1.5 transition-colors {selectedPersonId === p.person_id ? 'bg-emerald-600/20 text-emerald-300' : 'text-zinc-300 hover:bg-zinc-800'}"
 						>
-							<div class="w-5 h-5 rounded-full bg-zinc-700 flex items-center justify-center text-zinc-400 shrink-0"><User size={10} /></div>
+							<div class="w-5 h-5 rounded-full bg-zinc-700 flex items-center justify-center text-zinc-400 shrink-0">
+								{#if p.person_id === IGNORED}<EyeOff size={10} />{:else}<User size={10} />{/if}
+							</div>
 							<span class="flex-1 text-sm truncate">{p.person_name}</span>
 							<span class="text-xs text-zinc-500">{p.count}</span>
 						</button>
@@ -874,7 +907,7 @@
 							{/if}
 
 							<!-- Representative faces (bounded — clusters can run into the thousands) -->
-							<div class="grid gap-2 mb-1 select-none" style="grid-template-columns: repeat(auto-fill, minmax({$thumbSizeStore}px, 1fr))"
+							<div class="grid gap-2 mb-1 select-none" style="grid-template-columns: repeat(auto-fill, minmax({tileSize}px, 1fr))"
 								use:dragSelect={excluding}>
 								{#each displayedFaces as f (f.id)}
 									{@const isOut = deselected.has(f.id)}
@@ -884,7 +917,7 @@
 											class="relative aspect-square w-full rounded-lg overflow-hidden border transition-all {isOut ? 'border-zinc-800 opacity-30' : 'border-zinc-700 hover:border-violet-500'}"
 											title="{isOut ? 'Excluded — click or drag to include' : 'Click or drag to exclude from batch action'} · double-click to open the photo"
 										>
-											<img src="/media/face/{f.id}?size=150" alt="Cluster face" class="w-full h-full object-cover" loading="lazy" draggable="false" />
+											{@render tileImage(f.id, 150, 'Cluster face')}
 											{#if f.score !== undefined}
 												<span class="absolute top-1 left-1 text-[9px] font-semibold px-1 rounded {scoreBadgeClass(f.score)}">{Math.round(f.score * 100)}%</span>
 											{/if}
@@ -942,11 +975,11 @@
 							<p class="text-sm">Nothing auto-confirmed yet</p>
 						</div>
 					{:else}
-						<div class="grid gap-3" style="grid-template-columns: repeat(auto-fill, minmax({$thumbSizeStore}px, 1fr))">
+						<div class="grid gap-3" style="grid-template-columns: repeat(auto-fill, minmax({tileSize}px, 1fr))">
 							{#each autoConfirmedFaces as f (f.id)}
 								<div class="relative group rounded-lg overflow-hidden border border-zinc-800">
-									<button ondblclick={() => previewPhotoId = f.photo_id} title="Double-click to open the photo" class="block w-full aspect-square bg-zinc-800">
-										<img src="/media/face/{f.id}?size=200" alt="Auto-confirmed face" class="w-full h-full object-cover" loading="lazy" />
+									<button ondblclick={() => previewPhotoId = f.photo_id} title="Double-click to open the photo" class="block w-full aspect-square bg-zinc-800 {wholePhoto ? 'pb-4' : ''}">
+										{@render tileImage(f.id, 200, 'Auto-confirmed face')}
 									</button>
 									{#if f.score !== null}
 										<div class="absolute top-1 left-1 text-[10px] font-semibold px-1.5 py-0.5 rounded {scoreBadgeClass(f.score)}">
@@ -987,20 +1020,21 @@
 							</button>
 							<button onclick={() => selectPersonTab('confirmed')}
 								class="px-2.5 py-1 rounded-md transition-colors {personTab === 'confirmed' ? 'bg-emerald-600 text-white' : 'text-zinc-400 hover:text-zinc-200'}">
-								Confirmed
+								{selectedPersonId === IGNORED ? 'Already ignored' : 'Confirmed'}
 							</button>
 						</div>
 						{#if personTab === 'candidates'}
 							<div class="flex items-center gap-2 ml-2">
 								<span class="text-xs text-zinc-500">Confidence ≥</span>
-								<input type="range" min="0.35" max="0.95" step="0.01" bind:value={confidenceThreshold} class="w-32 accent-emerald-400" />
-								<span class="text-xs text-zinc-300 w-10 font-mono">{Math.round(confidenceThreshold * 100)}%</span>
+								<input type="range" min="0.35" max="0.95" step="0.01" value={threshold} class="w-32 accent-emerald-400"
+									oninput={(e) => { const v = +e.currentTarget.value; if (selectedPersonId === IGNORED) ignoredThreshold = v; else confidenceThreshold = v; }} />
+								<span class="text-xs text-zinc-300 w-10 font-mono">{Math.round(threshold * 100)}%</span>
 							</div>
 							<div class="ml-auto flex items-center gap-2">
 								<!-- off while faces are selected, so "all" is not taken for "selected" -->
 								<button onclick={confirmAllEligible} disabled={!eligibleCandidates.length || candidateActionBusy || pickedFaces.length > 0}
 									class="text-xs px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1 disabled:opacity-50">
-									<Check size={12} /> Confirm all {eligibleCandidates.length}
+									<Check size={12} /> {selectedPersonId === IGNORED ? 'Ignore' : 'Confirm'} all {eligibleCandidates.length}
 								</button>
 								<button onclick={skipAllShown} disabled={!candidates.length || pickedFaces.length > 0}
 									class="text-xs px-3 py-1.5 rounded bg-zinc-700 hover:bg-zinc-600 text-zinc-300 flex items-center gap-1 disabled:opacity-50">
@@ -1020,13 +1054,13 @@
 						{:else if candidates.length === 0}
 							<div class="flex flex-col items-center justify-center h-48 gap-2 text-zinc-600">
 								<Check size={32} />
-								<p class="text-sm">No candidate faces for this person</p>
+								<p class="text-sm">{selectedPersonId === IGNORED ? 'Nothing left that looks like an ignored face' : 'No candidate faces for this person'}</p>
 							</div>
 						{:else}
-							<div class="grid gap-3 select-none" style="grid-template-columns: repeat(auto-fill, minmax({$thumbSizeStore}px, 1fr))"
+							<div class="grid gap-3 select-none" style="grid-template-columns: repeat(auto-fill, minmax({tileSize}px, 1fr))"
 								use:dragSelect={picking}>
 								{#each candidates as c, i (c.face_id)}
-									{@const eligible = c.score >= confidenceThreshold && !excludedFaceIds.has(c.face_id)}
+									{@const eligible = c.score >= threshold && !excludedFaceIds.has(c.face_id)}
 									{@const chosen = picked.has(c.face_id)}
 									{#if i === 0 && suggestedShown}
 										<p class="col-span-full text-xs font-semibold text-zinc-300">
@@ -1045,8 +1079,8 @@
 										role="group"
 									>
 										<button ondblclick={() => previewPhotoId = c.photo_id} aria-pressed={chosen}
-											title="Click or drag to select · double-click to open the photo" class="block w-full aspect-square bg-zinc-800">
-											<img src="/media/face/{c.face_id}?size=200" alt="Face candidate" class="w-full h-full object-cover" loading="lazy" draggable="false" />
+											title="Click or drag to select · double-click to open the photo" class="block w-full aspect-square bg-zinc-800 {wholePhoto ? 'pb-7' : ''}">
+											{@render tileImage(c.face_id, 200, 'Face candidate')}
 										</button>
 										<div class="absolute top-1 left-1 text-[10px] font-semibold px-1.5 py-0.5 rounded {scoreBadgeClass(c.score)}">
 											{Math.round(c.score * 100)}%
@@ -1056,7 +1090,7 @@
 										{/if}
 										<div class="absolute inset-x-0 bottom-0 flex bg-gradient-to-t from-black/80 to-transparent pt-4 transition-opacity {i === focusedIndex ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}">
 											<button data-act onclick={() => confirmFace(c.face_id)}
-												class="flex-1 py-1.5 flex items-center justify-center text-emerald-400 hover:bg-emerald-500/20" title="Confirm">
+												class="flex-1 py-1.5 flex items-center justify-center text-emerald-400 hover:bg-emerald-500/20" title={selectedPersonId === IGNORED ? 'Ignore' : 'Confirm'}>
 												<Check size={14} />
 											</button>
 											<button data-act onclick={() => skipFaces([c.face_id])}
@@ -1073,11 +1107,13 @@
 								<div class="sticky bottom-3 z-20 mt-3 mx-auto w-fit flex flex-wrap items-center justify-center gap-2 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 shadow-2xl">
 									<span class="text-xs font-semibold text-sky-300">{pickedFaces.length} selected</span>
 									<button onclick={() => assignFaces(pickedFaces, selectedPersonId as number)} disabled={candidateActionBusy}
-										class="{btn} bg-emerald-600 hover:bg-emerald-500 text-white"><Check size={12} /> Confirm as {selectedName}</button>
+										class="{btn} bg-emerald-600 hover:bg-emerald-500 text-white"><Check size={12} /> {selectedPersonId === IGNORED ? 'Ignore' : `Confirm as ${selectedName}`}</button>
 									<button onclick={() => pickerOpen = true} disabled={candidateActionBusy}
 										class="{btn} bg-zinc-700 hover:bg-zinc-600 text-zinc-200"><Search size={12} /> Someone else…</button>
 									<button onclick={() => skipFaces(pickedIds)} class="{btn} bg-zinc-700 hover:bg-zinc-600 text-zinc-200">Skip</button>
-									<button onclick={() => ignoreFaces(pickedIds)} class="{btn} bg-zinc-700 hover:bg-amber-700 text-zinc-200"><EyeOff size={12} /> Ignore</button>
+									{#if selectedPersonId !== IGNORED}
+										<button onclick={() => ignoreFaces(pickedIds)} class="{btn} bg-zinc-700 hover:bg-amber-700 text-zinc-200"><EyeOff size={12} /> Ignore</button>
+									{/if}
 									<button onclick={() => deleteFaces(pickedIds)} class="{btn} bg-zinc-700 hover:bg-red-700 text-zinc-200"><X size={12} /> Delete</button>
 									<button onclick={() => picked = new Set()} class="{btn} text-zinc-400 hover:text-zinc-200">Clear</button>
 								</div>
@@ -1093,17 +1129,17 @@
 						{:else if confirmedFaces.length === 0}
 							<div class="flex flex-col items-center justify-center h-48 gap-2 text-zinc-600">
 								<User size={32} />
-								<p class="text-sm">No confirmed faces for this person yet</p>
+								<p class="text-sm">{selectedPersonId === IGNORED ? 'No ignored faces' : 'No confirmed faces for this person yet'}</p>
 							</div>
 						{:else}
-							<div class="grid gap-3" style="grid-template-columns: repeat(auto-fill, minmax({$thumbSizeStore}px, 1fr))">
+							<div class="grid gap-3" style="grid-template-columns: repeat(auto-fill, minmax({tileSize}px, 1fr))">
 								{#each confirmedFaces as f, i (f.id)}
 									<button
 										onclick={() => closeupStartIndex = i}
 										class="relative group rounded-lg overflow-hidden border border-zinc-800 hover:border-emerald-500/60 transition-colors"
 									>
 										<div class="aspect-square bg-zinc-800">
-											<img src="/media/face/{f.id}?size=200" alt="Confirmed face" class="w-full h-full object-cover" loading="lazy" />
+											{@render tileImage(f.id, 200, 'Confirmed face')}
 										</div>
 										{#if f.score !== null}
 											<div class="absolute top-1 left-1 text-[10px] font-semibold px-1.5 py-0.5 rounded {scoreBadgeClass(f.score)}">

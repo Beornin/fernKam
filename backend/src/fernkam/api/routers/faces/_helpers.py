@@ -35,6 +35,18 @@ SCORE_UPDATE_SQL = (
 # so a face you accepted or ignored in between stays as you set it.
 STILL_UNREVIEWED = Face.status.in_(("unconfirmed", "suggested"))
 
+# "Ignored" is listed and suggested like a person with very many faces. It has no tag (ignored faces
+# have no person_tag_id), so 0 stands for it; a face suggested as Ignored is 'suggested' with no person.
+IGNORED = 0
+# For a table `near` (embedding_v, score against ignored faces): how alike the closest face someone
+# has a name on. A face that alike at the auto-confirm level is never ignored for you, however close an
+# ignored face is: otherwise one ignored photo of someone swallows the next one, and that one the next.
+NAMED_SCORE = (
+    "coalesce((SELECT 1 - (k.embedding_v <=> near.embedding_v) FROM faces k "
+    "WHERE k.status = 'confirmed' AND k.person_tag_id IS NOT NULL AND k.embedding_v IS NOT NULL "
+    "ORDER BY k.embedding_v <=> near.embedding_v LIMIT 1), 0)"
+)
+
 
 # ─────────────────────────── tiny helpers ─────────────────────────────────────
 
@@ -195,11 +207,16 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
     """k-NN voting + margin test sweep against confirmed/ignored pools.
 
     For each unconfirmed/suggested face:
-    1. Find the nearest K confirmed faces via HNSW LATERAL.
+    0. "Ignored" goes first, but never for a face that is >= auto threshold like a confirmed one. A face
+       nearer an ignored face than any confirmed one is ignored (>= auto threshold, and like no one
+       named) or suggested as Ignored (>= suggest threshold), and no person is tried.
+    1. Compare two ways: with the nearest K confirmed faces, and with the person averages
+       (person_centroids). Either can put a name forward; the closest faces need to be more alike.
     2. Aggregate per-person: vote count + best cosine score.
-    3. Auto-confirm if: best_score >= adaptive_thresh AND votes >= min_votes AND
-       (best_score - 2nd_place_score) >= margin.
-    4. Promote to 'suggested' if best_score >= suggest_thresh (review queue).
+    3. Auto-confirm if: best_score >= threshold AND votes >= min_votes AND
+       (best_score - 2nd_place_score) >= margin, and the two ways don't name different people.
+       Closest faces count only if a person (or the import) named them, so one bad guess can't spread.
+    4. Promote to 'suggested' if best_score passes the offer level (review queue).
     5. A face that passes neither loses the name a scan or an earlier sweep saved on it.
 
     since_dt: if provided, only process faces created after this timestamp
@@ -221,7 +238,7 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
         quality_filter += " AND (blur_score IS NULL OR blur_score >= :min_blur)"
     quality_params: dict = {"min_det": min_det or 0.0, "min_px": min_px or 0, "min_blur": min_blur or 0.0}
 
-    # ── 1. Ignored pool: nearest ignored face >= auto_thresh → auto-ignore ──
+    # ── 1. Ignored pool: faces nearer an ignored face than anyone ──
     ignored_q = _sql(f"""
         WITH unc AS (
             SELECT id, embedding_v
@@ -230,33 +247,46 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
               AND embedding_v IS NOT NULL
               {since_filter}
               {quality_filter}
+        ),
+        near AS MATERIALIZED (
+            SELECT u.id, u.embedding_v,
+                   1 - (u.embedding_v <=> i.embedding_v) AS score
+            FROM unc u
+            CROSS JOIN LATERAL (
+                SELECT embedding_v
+                FROM faces
+                WHERE status = 'ignored' AND embedding_v IS NOT NULL
+                ORDER BY embedding_v <=> u.embedding_v
+                LIMIT 1
+            ) i
+            WHERE 1 - (u.embedding_v <=> i.embedding_v) >= :thresh
         )
-        SELECT u.id,
-               1 - (u.embedding_v <=> i.embedding_v) AS score
-        FROM unc u
-        CROSS JOIN LATERAL (
-            SELECT embedding_v
-            FROM faces
-            WHERE status = 'ignored' AND embedding_v IS NOT NULL
-            ORDER BY embedding_v <=> u.embedding_v
-            LIMIT 1
-        ) i
-        WHERE 1 - (u.embedding_v <=> i.embedding_v) >= :thresh
+        SELECT id, score, {NAMED_SCORE} AS named FROM near
     """)
     auto_ignore: list = []
+    like_ignored: dict = {}   # face → score: to suggest as Ignored
+    matched_ignored = False
     try:
-        rows = (await db.execute(ignored_q, {"thresh": auto_thresh - 0.005, **since_params, **quality_params})).fetchall()
-        auto_ignore = [r[0] for r in rows]
+        rows = (await db.execute(ignored_q, {"thresh": suggest_thresh - 0.005, **since_params, **quality_params})).fetchall()
+        for face_id, score, named in rows:
+            if named >= auto_thresh - 0.005 or named >= score:
+                continue   # looks like someone you named: matched as a person
+            if score >= auto_thresh - 0.005 and named < suggest_thresh:
+                auto_ignore.append(face_id)   # nobody sees these, so only faces like no one named
+            else:
+                like_ignored[face_id] = round(float(score), 4)
+        matched_ignored = True
     except Exception as e:
         logger.warning("[AUTO-CONFIRM] ignored pool query skipped: %s", e)
 
-    # ── 2. Confirmed pool: prefer person_centroids (multi-centroid, faster) ──
+    # ── 2. Confirmed pool: the closest confirmed faces, and the person averages ──
+    # The averages alone miss many: someone photographed since childhood looks little like their average.
     centroid_count = (await db.execute(_sql(
         "SELECT count(*) FROM person_centroids WHERE embedding_v IS NOT NULL"
     ))).scalar_one()
 
-    if centroid_count > 0:
-        confirmed_q = _sql(f"""
+    def against(pool: str):
+        return _sql(f"""
             WITH unc AS (
                 SELECT id, person_tag_id, embedding_v
                 FROM faces
@@ -269,60 +299,57 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
             SELECT u.id          AS face_id,
                    u.person_tag_id AS unc_ptid,
                    c.person_tag_id AS nbr_ptid,
-                   1 - (u.embedding_v <=> c.embedding_v) AS score
+                   1 - (u.embedding_v <=> c.embedding_v) AS score,
+                   c.named         AS named
             FROM unc u
             CROSS JOIN LATERAL (
-                SELECT person_tag_id, embedding_v
-                FROM person_centroids
-                WHERE embedding_v IS NOT NULL
+                {pool}
                 ORDER BY embedding_v <=> u.embedding_v
                 LIMIT :k
             ) c
         """)
-    else:
-        confirmed_q = _sql(f"""
-            WITH unc AS (
-                SELECT id, person_tag_id, embedding_v
-                FROM faces
-                WHERE status IN ('unconfirmed', 'suggested')
-                  AND embedding_v IS NOT NULL
-                  AND ( :exclude_count = 0 OR id <> ALL(CAST(:exclude_ids AS uuid[])) )
-                  {since_filter}
-                  {quality_filter}
-            )
-            SELECT u.id          AS face_id,
-                   u.person_tag_id AS unc_ptid,
-                   c.person_tag_id AS nbr_ptid,
-                   1 - (u.embedding_v <=> c.embedding_v) AS score
-            FROM unc u
-            CROSS JOIN LATERAL (
-                SELECT person_tag_id, embedding_v
-                FROM faces
-                WHERE status = 'confirmed'
-                  AND person_tag_id IS NOT NULL
-                  AND embedding_v IS NOT NULL
-                  AND (best_match_score IS NULL OR best_match_score >= :ref_min)
-                ORDER BY embedding_v <=> u.embedding_v
-                LIMIT :k
-            ) c
-        """)
-    try:
-        params = {
-            "exclude_count": len(auto_ignore),
-            "exclude_ids": [str(x) for x in auto_ignore],
-            "k": knn_k,
-            "ref_min": min_ref_score,
-            **since_params,
-            **quality_params,
-        }
-        rows = (await db.execute(confirmed_q, params)).fetchall()
-    except Exception as e:
-        logger.warning("[AUTO-CONFIRM] confirmed pool query skipped: %s", e)
-        rows = []
 
-    # ── 3. Aggregate k-NN votes per person per face ──
-    face_votes: dict = defaultdict(lambda: defaultdict(lambda: [0, 0.0]))
+    # (query, auto-confirm at, offer at). One look-alike face is weaker evidence than an average of many,
+    # so it has to be more alike. None: the person's own adaptive threshold.
+    pools = [(against(
+        "SELECT person_tag_id, embedding_v, confirmed_by IS DISTINCT FROM 'auto' AS named FROM faces "
+        "WHERE status = 'confirmed' AND person_tag_id IS NOT NULL AND embedding_v IS NOT NULL "
+        "AND (best_match_score IS NULL OR best_match_score >= :ref_min)"
+    ), auto_thresh + 0.05, suggest_thresh + 0.10)]
+    if centroid_count > 0:
+        pools.append((against(
+            "SELECT person_tag_id, embedding_v, true AS named FROM person_centroids WHERE embedding_v IS NOT NULL"
+        ), None, suggest_thresh))
+    params = {
+        "exclude_count": len(auto_ignore) + len(like_ignored),
+        "exclude_ids": [str(x) for x in (*auto_ignore, *like_ignored)],
+        "k": knn_k,
+        "ref_min": min_ref_score,
+        **since_params,
+        **quality_params,
+    }
+
+    # ── 3. Aggregate k-NN votes per person per face, for each pool ──
     face_unc_ptid: dict = {}
+    tallies: list = []   # (face → person → [votes, best score, best score on a named face], auto at, offer at)
+    for query, auto_at, offer_at in pools:
+        try:
+            rows = (await db.execute(query, params)).fetchall()
+        except Exception as e:
+            logger.warning("[AUTO-CONFIRM] confirmed pool query skipped: %s", e)
+            rows = []
+        tally: dict = defaultdict(lambda: defaultdict(lambda: [0, 0.0, 0.0]))
+        for face_id, unc_ptid, nbr_ptid, score, named in rows:
+            if nbr_ptid is None:
+                continue
+            s = float(score)
+            entry = tally[face_id][nbr_ptid]
+            entry[0] += 1
+            entry[1] = max(entry[1], s)
+            if named:
+                entry[2] = max(entry[2], s)
+            face_unc_ptid[face_id] = unc_ptid
+        tallies.append((tally, auto_at, offer_at))
 
     # Confidence scaling: how many confirmed examples each person has
     fc_rows = (await db.execute(_sql(
@@ -336,22 +363,12 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
     person_min_dates: dict = await _resolve_person_min_dates(db)
     face_photo_dates: dict = {}  # face_id -> datetime.date | None  (populated after vote loop)
 
-    for face_id, unc_ptid, nbr_ptid, score in rows:
-        if nbr_ptid is None:
-            continue
-        s = float(score)
-        entry = face_votes[face_id][nbr_ptid]
-        entry[0] += 1
-        if s > entry[1]:
-            entry[1] = s
-        face_unc_ptid[face_id] = unc_ptid
-
-    if person_min_dates and face_votes:
+    if person_min_dates and face_unc_ptid:
         ph_date_rows = (await db.execute(_sql(
             "SELECT f.id, p.taken_at FROM faces f "
             "JOIN photos p ON p.id = f.photo_id "
             "WHERE f.id = ANY(CAST(:fids AS uuid[]))"
-        ), {"fids": [str(f) for f in face_votes.keys()]})).fetchall()
+        ), {"fids": [str(f) for f in face_unc_ptid]})).fetchall()
         for fid, taken in ph_date_rows:
             face_photo_dates[fid] = taken.date() if taken else None
 
@@ -361,49 +378,44 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
     score_updates: list = []
     stale: list = []   # faces whose saved name passes neither rule
 
-    for face_id, person_scores in face_votes.items():
-        unc_ptid = face_unc_ptid.get(face_id)
-        candidates = sorted(
-            [(ptid, data[0], data[1]) for ptid, data in person_scores.items()],
-            key=lambda x: -x[2],
-        )
-        if not candidates:
-            continue
+    for face_id, unc_ptid in face_unc_ptid.items():
+        sure: list = []    # (score, person): passes to auto-confirm
+        offer: list = []   # (score, person): passes to be suggested
+        best = 0.0
+        for tally, auto_at, offer_at in tallies:
+            ranked = sorted(tally.get(face_id, {}).items(), key=lambda x: -x[1][1])
+            if not ranked:
+                continue
+            ptid, (votes, score, on_named) = ranked[0]
+            second = ranked[1][1][1] if len(ranked) > 1 else 0.0
+            best = max(best, score)
 
-        p1_ptid, p1_votes, p1_score = candidates[0]
-        p2_score = candidates[1][2] if len(candidates) > 1 else 0.0
+            # Birth-date guard: not someone born after the photo was taken
+            born, photo_date = person_min_dates.get(int(ptid)), face_photo_dates.get(face_id)
+            if born and photo_date is not None and photo_date < born:
+                continue
 
-        s = round(p1_score, 4)
-        score_updates.append({"id": face_id, "s": s})
+            at = auto_at or _adaptive_auto_confirm_thresh(
+                auto_thresh, person_face_counts.get(int(ptid), 0), floor=adaptive_floor)
+            if round(on_named, 2) >= at and votes >= min_votes and score - second >= margin:
+                sure.append((score, ptid))
+            elif score >= offer_at:
+                offer.append((score, ptid))
 
-        target = unc_ptid if (unc_ptid is not None and unc_ptid == p1_ptid) else p1_ptid
+        forward = sure + offer
+        chosen = max(forward, key=lambda x: x[0]) if forward else None
+        score_updates.append({"id": face_id, "s": round(chosen[0] if chosen else best, 4)})
 
-        # Birth-date guard: nullify target if photo predates person's birth
-        if target is not None and person_min_dates:
-            min_date = person_min_dates.get(int(target))
-            if min_date:
-                photo_date = face_photo_dates.get(face_id)
-                if photo_date is not None and photo_date < min_date:
-                    target = None
-
-        margin_ok = (p1_score - p2_score) >= margin
-        votes_ok = p1_votes >= min_votes
-        effective_thresh = _adaptive_auto_confirm_thresh(
-            auto_thresh, person_face_counts.get(int(target), 0) if target is not None else 0,
-            floor=adaptive_floor,
-        )
-        score_ok = round(p1_score, 2) >= effective_thresh
-
-        if score_ok and votes_ok and margin_ok and target is not None:
-            pending[face_id] = target
-        elif p1_score >= suggest_thresh and target is not None:
-            suggest_updates.append({"id": face_id, "ptid": target})
+        if sure and len({p for _, p in forward}) == 1:
+            pending[face_id] = chosen[1]
+        elif chosen:
+            suggest_updates.append({"id": face_id, "ptid": chosen[1]})
         elif unc_ptid is not None:
             stale.append(face_id)
 
     logger.info(
-        "[AUTO-CONFIRM] %d auto-ignore, %d auto-confirm, %d suggest, %d names removed, %d scored",
-        len(auto_ignore), len(pending), len(suggest_updates), len(stale), len(score_updates),
+        "[AUTO-CONFIRM] %d auto-ignore, %d like ignored, %d auto-confirm, %d suggest, %d names removed, %d scored",
+        len(auto_ignore), len(like_ignored), len(pending), len(suggest_updates), len(stale), len(score_updates),
     )
 
     # ── 5. Persist: ignored ──
@@ -411,6 +423,18 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
         await db.execute(
             update(Face).where(in_ids(Face.id, auto_ignore), STILL_UNREVIEWED)
             .values(status="ignored", person_tag_id=None)
+        )
+    if matched_ignored:   # suggestions for Ignored are made afresh: one that no longer holds goes back
+        await db.execute(_sql(
+            "UPDATE faces SET status = 'unconfirmed' WHERE status = 'suggested' AND person_tag_id IS NULL "
+            f"AND id <> ALL(CAST(:ids AS uuid[])) {since_filter}"
+        ), {"ids": [str(x) for x in like_ignored], **since_params})
+    if like_ignored:
+        ids = list(like_ignored)
+        await db.execute(_sql(SCORE_UPDATE_SQL), {"ids": ids, "ss": [like_ignored[i] for i in ids]})
+        await db.execute(
+            update(Face).where(in_ids(Face.id, ids), STILL_UNREVIEWED)
+            .values(status="suggested", person_tag_id=None)
         )
 
     # ── 6. Persist: bulk score update ──
@@ -505,7 +529,7 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
     return {
         "confirmed": len(clean),
         "ignored": len(auto_ignore),
-        "suggested": len(to_suggest),
+        "suggested": len(to_suggest) + len(like_ignored),
         "cleared": cleared,
         "scored": len(score_updates),
         "confirmed_person_ids": sorted(set(clean.values())),
@@ -742,11 +766,64 @@ async def _relearn_person_bg(
     from fernkam.db.session import async_session_factory
     try:
         async with async_session_factory() as bg_db:
+            if person_tag_id == IGNORED:   # "Ignored" has no likeness to average: its new faces are searched
+                await _suggest_like_ignored(bg_db, seed_face_ids)
+                return
             if propagate:
                 await _auto_confirm_similar(bg_db, person_tag_id, seed_face_ids)
             await _rebuild_person_centroids(bg_db, person_ids={person_tag_id})
     except Exception as exc:  # noqa: BLE001
         logger.warning("relearn person %s failed: %s", person_tag_id, exc)
+
+
+async def _suggest_like_ignored(db, face_ids: list) -> None:
+    """After faces are ignored: unnamed look-alikes of them are suggested as Ignored too."""
+    from sqlalchemy import text as _sql
+
+    thresholds = await _thresholds(db)
+    seeds = (await db.execute(_sql(
+        "SELECT vector_send(embedding_v) FROM faces WHERE id = ANY(CAST(:ids AS uuid[])) "
+        "AND status = 'ignored' AND embedding_v IS NOT NULL"), {"ids": [str(x) for x in face_ids]})).scalars().all()
+    if not seeds:
+        return
+    others = (await db.execute(_sql(
+        "SELECT id, vector_send(embedding_v) FROM faces "
+        "WHERE (status = 'unconfirmed' OR status = 'suggested' AND person_tag_id IS NULL) "
+        "AND embedding_v IS NOT NULL AND (det_score IS NULL OR det_score >= :min_det) "
+        "AND (:min_px = 0 OR w >= :min_px AND h >= :min_px) AND (blur_score IS NULL OR blur_score >= :min_blur)"
+    ), {"min_det": thresholds[6] or 0.0, "min_px": thresholds[7] or 0, "min_blur": thresholds[8] or 0.0})).all()
+    if not others:
+        return
+    ids, scores = await asyncio.get_running_loop().run_in_executor(None, _alike, others, seeds, thresholds[1] - 0.005)
+    await db.execute(_sql(f"""
+        WITH near AS (
+            SELECT u.id, u.score, f.embedding_v
+            FROM unnest(CAST(:ids AS uuid[]), CAST(:scores AS numeric(5,4)[])) AS u(id, score)
+            JOIN faces f ON f.id = u.id
+        ),
+        weighed AS MATERIALIZED (SELECT id, score, {NAMED_SCORE} AS named FROM near)
+        UPDATE faces SET status = 'suggested', person_tag_id = NULL,
+            best_match_score = greatest(w.score, CASE WHEN faces.status = 'suggested' THEN faces.best_match_score END)
+        FROM weighed w
+        WHERE faces.id = w.id
+          AND (faces.status = 'unconfirmed' OR faces.status = 'suggested' AND faces.person_tag_id IS NULL)
+          AND w.score > w.named AND w.named < :auto
+    """), {"ids": ids, "scores": scores, "auto": thresholds[0] - 0.005})
+    await db.commit()
+
+
+def _alike(others: list, seeds: list, thresh: float) -> tuple[list, list]:
+    """Of `others` (id, vector_send bytes), those at least `thresh` alike one of `seeds`, and how alike.
+    Blocking: run it in an executor. numpy, because in SQL 500 new faces against 20,000 took 128 s."""
+    import numpy as np
+
+    def unit(blobs):   # vector_send: a 4-byte header, then big-endian float32
+        a = np.frombuffer(b"".join(b[4:] for b in blobs), dtype=">f4").reshape(len(blobs), -1).astype(np.float32)
+        return a / np.linalg.norm(a, axis=1, keepdims=True)
+
+    score = (unit([v for _, v in others]) @ unit(seeds).T).max(axis=1)
+    hits = np.flatnonzero(score >= thresh)
+    return [str(others[i][0]) for i in hits], [float(score[i]) for i in hits]
 
 
 _relearn_seeds: dict[int, set] = {}            # person → faces confirmed since their last run began

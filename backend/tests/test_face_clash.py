@@ -48,12 +48,12 @@ async def main() -> None:
         try:
             await db.execute(text("CREATE TEMP TABLE tags (id int PRIMARY KEY, name text)"))
             await db.execute(text("CREATE TEMP TABLE faces (id uuid PRIMARY KEY, photo_id int, status text, "
-                                  "person_tag_id int, embedding_v vector(3))"))
+                                  "person_tag_id int, embedding_v vector(3), best_match_score numeric(5,4))"))
             await db.execute(text("CREATE TEMP TABLE person_centroids (person_tag_id int, embedding_v vector(3))"))
             await db.execute(text("INSERT INTO pg_temp.tags VALUES (1, 'Alice'), (2, 'Mia and Max - TWINS'), (3, 'Bob')"))
             await db.execute(text("INSERT INTO pg_temp.person_centroids VALUES (1, '[1,0,0]'), (2, '[0,0,1]')"))
             await db.execute(
-                text("INSERT INTO pg_temp.faces VALUES (:id, :photo, :status, :person, CAST(:v AS vector))"),
+                text("INSERT INTO pg_temp.faces (id, photo_id, status, person_tag_id, embedding_v) VALUES (:id, :photo, :status, :person, CAST(:v AS vector))"),
                 [{"id": F[n], "photo": ph, "status": st, "person": pp, "v": v} for n, (ph, st, pp, v) in FACES.items()])
 
             async def offered(person: int) -> set:

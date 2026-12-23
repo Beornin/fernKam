@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from io import BytesIO
 from pathlib import Path
 from typing import AsyncIterator, Literal
 from uuid import UUID
@@ -15,6 +16,7 @@ from fernkam.db.models.photos import Face, Photo
 from fernkam.media_types import MIME_MAP, RAW_EXTENSIONS, VIDEO_EXTENSIONS
 from fernkam.thumbnails import (
     generate_thumbnail_bytes,
+    read_thumbnail_from_disk,
     thumb_cache_path,
     write_thumbnail_to_disk,
     photo_disk_path,
@@ -114,6 +116,52 @@ def _generate_face_crop(src: Path, x: int, y: int, w: int, h: int, size: int, pa
     crop = cv2.resize(crop, (size, size), interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode(".webp", crop, [cv2.IMWRITE_WEBP_QUALITY, 90 if size > STORED_CROP_SIZE else 85])
     return bytes(buf) if ok else None
+
+
+def _boxed(preview: bytes, box: tuple[int, int, int, int], stored: tuple[int, int], size: int) -> bytes:
+    """Blocking: a photo's preview, no larger than `size`, with a box around one face.
+    box is on the picture as shown, like the preview; stored (width, height) may be sideways."""
+    from PIL import Image, ImageDraw
+
+    im = Image.open(BytesIO(preview)).convert("RGB")
+    im.thumbnail((size, size))
+    w, h = stored
+    if (w > h) != (im.width > im.height):
+        w, h = h, w
+    sx, sy = im.width / w, im.height / h
+    x, y, bw, bh = box
+    line = max(2, round(max(im.size) / 200))
+    left, top, right, bottom = x * sx - line, y * sy - line, (x + bw) * sx + line, (y + bh) * sy + line
+    draw = ImageDraw.Draw(im)
+    draw.rectangle([left - line, top - line, right + line, bottom + line], outline="black", width=line)
+    draw.rectangle([left, top, right, bottom], outline=(250, 204, 21), width=line)
+    out = BytesIO()
+    im.save(out, "WEBP", quality=85)
+    return out.getvalue()
+
+
+@router.get("/face/{face_id}/context")
+async def serve_face_in_photo(face_id: UUID, db: DB, size: int = Query(600, ge=200, le=960)) -> Response:
+    """The whole photo with a box around this face, for checking who it is."""
+    row = (await db.execute(
+        select(Face.x, Face.y, Face.w, Face.h, Photo.id, Photo.album_path, Photo.filename,
+               Photo.width, Photo.height)
+        .join(Photo, Photo.id == Face.photo_id).where(Face.id == face_id))).one_or_none()
+    if not row or row.x is None or not row.width or not row.height:
+        raise HTTPException(404, "No face box")
+
+    loop = asyncio.get_event_loop()
+    preview = await loop.run_in_executor(None, read_thumbnail_from_disk, row.id, "lg")
+    if not preview:
+        src = photo_disk_path(row.album_path, row.filename)
+        preview = await loop.run_in_executor(None, generate_thumbnail_bytes, src, "lg")
+        if not preview:
+            raise HTTPException(422, "Could not read image")
+        await loop.run_in_executor(None, write_thumbnail_to_disk, row.id, "lg", preview)
+    data = await loop.run_in_executor(
+        None, _boxed, preview, (row.x, row.y, row.w or 0, row.h or 0), (row.width, row.height), size)
+    return Response(content=data, media_type="image/webp",
+                    headers={"Cache-Control": "private, max-age=3600"})
 
 
 @router.get("/face/{face_id}")

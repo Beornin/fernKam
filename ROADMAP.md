@@ -1696,6 +1696,45 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
   averaged. The Confirmed tab reloads each time it is opened and the menu count follows a save.
   `test_face_sweep.py`; 48 of 48 test files; at 1400x900 with saves stubbed, one ✓ updated 490 of
   490 tiles and a bulk confirm 487, none moved.
+- **"Ignored" is suggested like a person** (2026-12-22). Face Review lists it above the names: unnamed
+  faces at 50% or more like an ignored face, and nearer to it than to any confirmed face. ✓ or
+  "Ignore all" ignores them (any number per photo), "Someone else" names them, and ignoring a face
+  finds its look-alikes. When a face is ignored without asking: see the next entry. On the
+  live library (read-only) 18,861 unnamed faces gave 4,828 suggestions and 46 outright; the sweep's
+  ignored step takes 28 s (16 s before). Finding look-alikes after an ignore takes 1.2 s for one
+  face, 4.3 s for 500 (128 s in SQL, so the comparing is done in numpy). Skip lasts one visit: nothing
+  records "not this one". Also: Esc on the viewer in Face Review closed it without refreshing the
+  grid. `test_face_sweep.py`; 48 of 48 test files; page checked at 1400x900 with saves stubbed.
+- **Clear faces were going to Ignored** (2026-12-23). A face 70% like any ignored face was ignored,
+  at scan time and by the sweep, without asking whether it was more clearly someone named, and each
+  ignored copy then caught the next. Six sharp faces from one day, 80-91% like their person, traced
+  through 9-11 copies to one ignored photo. In the library 339 ignored faces are 70%+ like a named
+  person: 182 copied from an older ignored one, 116 a second copy in a photo where that person is
+  confirmed, 41 others. Separately, the sweep compared only with each person's three averages (since
+  late July, when it began building them), which misses people photographed over many years.
+  Now: a face 70%+ like a confirmed one is never ignored or offered as Ignored, and is ignored without
+  asking only if under 50% like anyone. The sweep also compares with the closest confirmed faces
+  (offered at 60%, auto-named at 75%, and only from faces a person or the import named); if the two
+  ways name different people, you decide. The grid shows at least the % a face was suggested at.
+  Measured on 3,000 hand-named faces with same-day shots hidden: no name offered 15.6% → 12.3%,
+  auto-named right 24.5% → 27.5%, auto-named wrong none before or after; with the person hidden
+  altogether, a name offered 2.4% → 3.5%, none auto-named. A sweep pass takes about 20 s longer.
+  Detection is sound: stored embeddings equal a fresh run, and nothing on that day was missed or
+  filtered. 279 wrongly ignored faces were put back to unconfirmed the same day (ignored 7,832 →
+  7,553; undo list in `backend/data/`); a read-only run of the next sweep auto-names 397 faces.
+  `test_face_sweep.py`; 48 of 48 test files.
+- **Whole photo in Face Review** (2026-12-23). A "Whole photo" button swaps every face tile for its
+  photo with a box on the face, and is remembered. Tiles are then 1.5× the thumbnail size: three
+  across at 1400x900, two at 900x600. The backend draws the box on the cached 960 px preview
+  (`/media/face/{id}/context`), 80-300 ms a tile. `test_face_context.py` (upright and sideways
+  photos); page checked with saves blocked.
+- **Rename a person in the Library** (2026-12-23). People rows show a pencil on hover, like Tags
+  (the existing `PATCH /api/people/{id}`: one person per name, the tag path follows, photos are
+  flagged for the next DB → Files). Both rename boxes now take the cursor on opening: `autofocus` is
+  ignored while the pencil has focus, so keys typed reached the Library's shortcuts, which rate or
+  label selected photos. Birth dates (`PERSON_MIN_DATES`) are matched by name, so renaming one of
+  those people means renaming them there too. Both boxes checked with saves blocked; the rename
+  itself run on the live database and rolled back.
 - **Ready to share** (2026-12-09). Every version of every file and every commit message was
   scanned for personal details and secrets: a personal test video and old local database
   passwords were found in early commits and removed from the whole history, along with paths

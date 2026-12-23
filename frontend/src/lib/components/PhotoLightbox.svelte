@@ -270,8 +270,12 @@ try {
 }
 }
 
+// Suggested with no person: it looks like faces you ignored, so accepting it ignores it
+const likeIgnored = (f: FaceOut) => f.status === 'suggested' && !f.person_tag_id;
+const faceName = (f: FaceOut) => f.person_name ?? (likeIgnored(f) ? 'Ignored?' : null);
+
 async function confirmFace(face: FaceOut) {
-const updated = await api.faces.update(face.id, { status: 'confirmed' });
+const updated = await api.faces.update(face.id, { status: likeIgnored(face) ? 'ignored' : 'confirmed' });
 photosChanged([face.photo_id]);
 liveFaces = liveFaces.map(f => f.id === updated.id ? updated : f);
 selectedFace = updated;
@@ -450,16 +454,16 @@ draggable={false}
 class="absolute border-2 transition-colors {faceBoxClass(face, selectedFace?.id === face.id)} hover:border-emerald-400"
 style="left:{rect.left}px;top:{rect.top}px;width:{rect.width}px;height:{rect.height}px;box-sizing:border-box;"
 onclick={() => { selectedFace = selectedFace?.id === face.id ? null : face; }}
-title={face.person_name ?? face.status + (face.score ? ` (${face.score.toFixed(2)})` : '')}
+title={faceName(face) ?? face.status + (face.score ? ` (${face.score.toFixed(2)})` : '')}
 >
 {#if face.score !== null && face.status !== 'confirmed'}
 <span class="absolute top-0 left-0 text-[9px] font-semibold px-1 rounded-br leading-tight {scoreBadgeClass(face.score)}">
 {Math.round(face.score * 100)}%
 </span>
 {/if}
-{#if face.person_name}
+{#if faceName(face)}
 <span class="absolute bottom-0 left-0 right-0 text-center text-[10px] font-medium bg-black/70 text-white py-0.5 leading-tight truncate px-1">
-{face.person_name}
+{faceName(face)}
 </span>
 {/if}
 </button>
@@ -634,7 +638,7 @@ title="Show on map"
 <div class="bg-zinc-800 rounded-lg p-3 mb-2 space-y-2">
 <p class="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
 <User size={12} />
-{selectedFace.person_name ?? 'Unidentified'}
+{faceName(selectedFace) ?? 'Unidentified'}
 </p>
 <div class="flex gap-1.5">
 <button
@@ -696,9 +700,9 @@ class="flex items-center gap-1 px-2 py-1 rounded text-xs transition-colors
 onclick={() => { selectedFace = selectedFace?.id === face.id ? null : face; }}
 >
 <User size={10} />
-{face.person_name ?? '?'}
+{faceName(face) ?? '?'}
 {#if face.status === 'suggested' && face.score != null}
-<span class="text-[10px] opacity-70" title="Suggested: how closely this face matches {face.person_name ?? 'them'}">{Math.round(face.score * 100)}%</span>
+<span class="text-[10px] opacity-70" title="Suggested: how closely this face matches {face.person_name ?? 'a face you ignored'}">{Math.round(face.score * 100)}%</span>
 {/if}
 </button>
 {/each}

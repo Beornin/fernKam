@@ -21,6 +21,7 @@ from ._helpers import (
     _resolve_sensitivity,
     _sensitivity_to_thresholds,
     relearned,
+    IGNORED,
 )
 
 router = APIRouter()
@@ -129,16 +130,18 @@ async def suggestions_people_list(db: DB, min_score: float = Query(0.45, ge=0, l
         )
     ).fetchall()
     counts: dict = {int(r[0]): int(r[1]) for r in rows}
-
-    if not counts:
-        return []
-
     tag_rows = (await db.execute(select(Tag.id, Tag.name).where(Tag.id.in_(counts.keys())))).fetchall()
     names = {r.id: r.name for r in tag_rows}
-    return sorted(
+    people = sorted(
         [{"person_id": pid, "person_name": names.get(pid, "?"), "count": cnt} for pid, cnt in counts.items()],
         key=lambda x: -x["count"],
     )
+    ignored = (await db.execute(
+        select(func.count(Face.id)).where(Face.status == "suggested", Face.person_tag_id.is_(None))
+    )).scalar_one()
+    if ignored:   # faces like the ones you ignored: listed like a person
+        people.insert(0, {"person_id": IGNORED, "person_name": "Ignored", "count": ignored})
+    return people
 
 
 @router.get("/candidates")
@@ -160,25 +163,37 @@ async def person_candidates(
     from sqlalchemy import text as _sql
 
     await relearned(person_tag_id)
-    centroid_count =(await db.execute(_sql(
+    if person_tag_id == IGNORED:   # no one likeness to score against: the saved suggestions are the grid
+        rows = (await db.execute(_sql(
+            "SELECT id, photo_id, status, best_match_score FROM faces "
+            "WHERE status = 'suggested' AND person_tag_id IS NULL "
+            "ORDER BY best_match_score DESC NULLS LAST, id LIMIT :limit"), {"limit": limit})).fetchall()
+        return [{"face_id": str(f), "photo_id": p, "status": s, "score": round(float(c or 0), 2)} for f, p, s, c in rows]
+    centroid_count = (await db.execute(_sql(
         "SELECT count(*) FROM person_centroids WHERE person_tag_id = :ptid AND embedding_v IS NOT NULL"
     ), {"ptid": person_tag_id})).scalar_one()
 
     tag_name = (await db.execute(select(Tag.name).where(Tag.id == person_tag_id))).scalar_one_or_none()
-    skip = "AND coalesce(person_tag_id, :ptid) = :ptid "   # not saved as someone else
+    skip = ("AND coalesce(person_tag_id, :ptid) = :ptid "   # not saved as someone else
+            "AND (status <> 'suggested' OR person_tag_id IS NOT NULL) ")   # nor as Ignored
     if not is_twins(tag_name):   # e.g. the other copies of a face in a collage
         skip += ("AND NOT EXISTS (SELECT 1 FROM faces cf WHERE cf.photo_id = faces.photo_id "
                  "AND cf.status = 'confirmed' AND cf.person_tag_id = :ptid)")
 
     params = {"ptid": person_tag_id, "min_score": min_score, "limit": limit}
+    # `saved`: what a sweep or scan suggested them at, which may come from one very alike face rather
+    # than the average, so it is never shown as less than that.
+    cand = f"""
+                SELECT id, photo_id, status, embedding_v,
+                       CASE WHEN status = 'suggested' THEN best_match_score END AS saved
+                FROM faces
+                WHERE status IN ('unconfirmed', 'suggested') AND embedding_v IS NOT NULL {skip}
+    """
     if centroid_count > 0:
         q = _sql(f"""
-            WITH cand AS (
-                SELECT id, photo_id, status, embedding_v FROM faces
-                WHERE status IN ('unconfirmed', 'suggested') AND embedding_v IS NOT NULL {skip}
-            )
+            WITH cand AS ({cand})
             SELECT c.id, c.photo_id, c.status,
-                   MAX(1 - (c.embedding_v <=> pc.embedding_v)) AS score
+                   greatest(MAX(1 - (c.embedding_v <=> pc.embedding_v)), MAX(c.saved)) AS score
             FROM cand c
             CROSS JOIN (
                 SELECT embedding_v FROM person_centroids
@@ -191,17 +206,14 @@ async def person_candidates(
         """)
     else:
         q = _sql(f"""
-            WITH cand AS (
-                SELECT id, photo_id, status, embedding_v FROM faces
-                WHERE status IN ('unconfirmed', 'suggested') AND embedding_v IS NOT NULL {skip}
-            ),
+            WITH cand AS ({cand}),
             ref AS (
                 SELECT embedding_v FROM faces
                 WHERE status = 'confirmed' AND person_tag_id = :ptid AND embedding_v IS NOT NULL
                 LIMIT 50
             )
             SELECT c.id, c.photo_id, c.status,
-                   MAX(1 - (c.embedding_v <=> ref.embedding_v)) AS score
+                   greatest(MAX(1 - (c.embedding_v <=> ref.embedding_v)), MAX(c.saved)) AS score
             FROM cand c
             CROSS JOIN ref
             GROUP BY c.id, c.photo_id, c.status
@@ -292,8 +304,8 @@ async def auto_confirm_all_faces(
                         await _rebuild_person_centroids(bg_db, person_ids=rebuild_person_ids)
                     r = await _auto_confirm_sweep(bg_db, since_dt=since_dt)
                     rebuild_person_ids = set(r.get("confirmed_person_ids") or [])
-                    for k in totals:
-                        totals[k] += r.get(k, 0)
+                    for k in totals:   # each pass re-makes every suggestion: the last count stands
+                        totals[k] = r.get(k, 0) + (0 if k == "suggested" else totals[k])
                     await task_manager.update_task(
                         task_id,
                         message=(
@@ -438,7 +450,7 @@ async def auto_confirm_incremental(db: DB) -> dict:
                     pass_num += 1
                     r = await _auto_confirm_sweep(bg_db, since_dt=since_dt)
                     for k in totals:
-                        totals[k] += r.get(k, 0)
+                        totals[k] = r.get(k, 0) + (0 if k == "suggested" else totals[k])
                     await task_manager.update_task(
                         task_id,
                         message=f"Pass {pass_num}: +{r['confirmed']} confirmed, +{r['ignored']} ignored",

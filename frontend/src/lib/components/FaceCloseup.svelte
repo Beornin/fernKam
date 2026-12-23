@@ -128,7 +128,7 @@
 					{/if}
 				</div>
 				<div class="text-center">
-					<div class="text-lg font-semibold text-zinc-100">{face.person_name ?? 'Unknown'}</div>
+					<div class="text-lg font-semibold text-zinc-100">{face.status === 'ignored' ? 'Ignored' : face.person_name ?? 'Unknown'}</div>
 					{#if face.score !== null}
 						<div class="text-xs mt-1.5 inline-block px-2 py-0.5 rounded {scoreBadgeClass(face.score)}">
 							{Math.round(face.score * 100)}% match
@@ -148,8 +148,8 @@
 			<button
 				onclick={() => pickerOpen = true} disabled={busy}
 				class="flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium disabled:opacity-50 transition-colors"
-				title="Wrong person — reassign (W)"
-			><UserX size={16} /> Wrong person</button>
+				title={face.status === 'ignored' ? 'Name this face (W)' : 'Wrong person — reassign (W)'}
+			><UserX size={16} /> {face.status === 'ignored' ? 'Someone…' : 'Wrong person'}</button>
 			<button
 				onclick={handleUnknown} disabled={busy}
 				class="flex items-center gap-2 px-4 py-2 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-zinc-200 font-medium disabled:opacity-50 transition-colors"

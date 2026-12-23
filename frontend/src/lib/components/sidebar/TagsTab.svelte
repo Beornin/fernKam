@@ -7,6 +7,7 @@
 	import { api, type TagOut } from '$lib/api';
 	import { Tag, ChevronRight, ChevronDown, User, Edit2, Trash2, Move, Search, Plus, Merge, Pin } from '@lucide/svelte';
 	import { buildFilterUrl } from '$lib/shellFilters';
+	import { focusAndSelect } from '$lib/a11y';
 
 	let selectedTagId = $derived(Number($page.url.searchParams.get('tag_id')) || null);
 
@@ -276,7 +277,8 @@
 	<div class="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
 		<div class="bg-zinc-900 rounded-lg p-5 w-80 border border-zinc-800">
 			<h2 class="text-sm font-semibold text-zinc-100 mb-3">Rename Tag</h2>
-			<input type="text" bind:value={editName}
+			<input type="text" bind:value={editName} use:focusAndSelect
+				onkeydown={(e) => { if (e.key === 'Enter') saveEdit(); else if (e.key === 'Escape') editingId = null; }}
 				class="w-full bg-zinc-800 border border-zinc-700 rounded px-3 py-2 text-sm text-zinc-200 focus:outline-none focus:ring-1 focus:ring-amber-500 mb-3"
 				placeholder="Tag name" />
 			<div class="flex gap-2 justify-end">

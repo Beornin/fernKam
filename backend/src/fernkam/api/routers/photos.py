@@ -613,23 +613,17 @@ async def _detect_and_suggest(photo_id: int, db: DB) -> tuple[list[FaceOut], int
     ign_batch = await find_similar_pg_batch(
         db, new_embs, ignored_only=True, k=1, min_score=AUTO_CONFIRM_THRESH,
     )
-
-    non_ign_idx = [i for i, r in enumerate(ign_batch) if not r]
-    conf_for_non_ign = await find_similar_pg_batch(
-        db, [new_embs[i] for i in non_ign_idx],
-        confirmed_only=True, k=1, min_score=SUGGEST_THRESH,
-    ) if non_ign_idx else []
-
-    conf_batch: list[list[dict]] = [[] for _ in new_dets]
-    for pos, orig_i in enumerate(non_ign_idx):
-        conf_batch[orig_i] = conf_for_non_ign[pos]
+    conf_batch = await find_similar_pg_batch(
+        db, new_embs, confirmed_only=True, k=1, min_score=SUGGEST_THRESH,
+    )
 
     # ── Step 5: Create Face records ──
     new_faces: list[tuple[Face, float | None]] = []
     suggested = 0
 
     for i, det in enumerate(new_dets):
-        if ign_batch[i]:
+        # Ignored without asking only when it looks like no one you've named
+        if ign_batch[i] and not conf_batch[i]:
             status = "ignored"
             person_tag_id = None
             score: float | None = round(float(det["score"]), 2)
