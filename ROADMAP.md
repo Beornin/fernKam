@@ -1735,6 +1735,27 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
   label selected photos. Birth dates (`PERSON_MIN_DATES`) are matched by name, so renaming one of
   those people means renaming them there too. Both boxes checked with saves blocked; the rename
   itself run on the live database and rolled back.
+- **Duplicates missed copies that weren't the same file** (2026-12-23). The page compared SHA-256
+  only: none of To sort's 127 photos had an identical twin, yet 73 were already in the library.
+  Three new tabs compare by picture: inside the staging folders (`AA_RAW`, `AB_TO_SORT`,
+  `AC_SORTED`), staging against the library, and inside the library. "Check staging" scans those
+  folders first, so a fresh dump is indexed. The CLIP index proposes each photo's 10 closest and
+  the thumbnails decide (shared points, one picture moved and scaled onto the other; too plain to
+  line up means compared whole). Measured: every copy was among CLIP's 5 closest.
+  Each group keeps the best (pixels, folder, named faces, your tags) and the ticked copies go to
+  the Recycle Bin in one step, their ratings and tags moving to what stays; one of every group
+  always stays. Pre-ticked: identical files, the same picture, and (staging only) a smaller
+  re-save. Never offered: a shot's RAW, TIFF and JPEG, and anything tagged as on Flickr.
+  Staging: 276 groups, 400 copies (260 are other frames of a shot, unticked). Against the
+  library: 189 groups, 215 copies, 107 pre-ticked (662 MB). Both take 45 s.
+  The library's own repeats are stricter. The first run flagged 12,718, almost all burst frames,
+  numbered camera files and numbered film scans; a copy there now has to sit exactly on the kept
+  one (within a pixel, no turn, same scale, under 1% of pixels changed: true of 98% of copies and
+  5% of other frames), and numbered neighbours and stacks are skipped. Now 122 groups, 125 copies
+  from 110,980 pictures in 11 min; the sampled ones are the same shot filed twice. Results are
+  kept in `data/duplicates.json`; videos match only as identical files. `test_visual_copies.py`; page
+  checked with saves blocked at 1400x900 and 900x600. Auto-clean now moves tags by id (two tags
+  of one name no longer break it).
 - **Ready to share** (2026-12-09). Every version of every file and every commit message was
   scanned for personal details and secrets: a personal test video and old local database
   passwords were found in early commits and removed from the whole history, along with paths

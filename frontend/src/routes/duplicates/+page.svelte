@@ -1,16 +1,21 @@
 <script lang="ts">
 	import { ask, notify } from '$lib/dialog.svelte';
-	import { api, type DedupPhoto, type DedupAutoCleanPlan } from '$lib/api';
+	import { api, type CopyView, type DedupPhoto, type DedupAutoCleanPlan } from '$lib/api';
 	import { onMount } from 'svelte';
 	import { Copy, Trash2, RefreshCw, ChevronDown, Sparkles, X, AlertTriangle, Video } from '@lucide/svelte';
 	import { statusCountStore } from '$lib/stores';
 	import { throttle } from '$lib/throttle';
 	import { formatBytes } from '$lib/format';
 	import PhotoLightbox from '$lib/components/PhotoLightbox.svelte';
+	import LookAlikes from '$lib/components/LookAlikes.svelte';
 
 	type DupGroup = { sha256: string; count: number; photos: DedupPhoto[] };
 
-	let stats = $state<{ hashed: number; unhashed: number; total: number; duplicate_groups: number; wasted_bytes: number } | null>(null);
+	let mode = $state<'files' | CopyView>('files');
+	const MODES: Array<['files' | CopyView, string]> = [
+		['files', 'Identical files'], ['staging', 'In staging'], ['incoming', 'Staging vs library'], ['library', 'In library'],
+	];
+	let stats = $state<{ hashed: number; unhashed: number; total: number; duplicate_groups: number; wasted_bytes: number; staging_folders: string[] } | null>(null);
 	let groups = $state<DupGroup[]>([]);
 	let totalGroups = $state(0);
 	let page = $state(1);
@@ -164,7 +169,13 @@
 	<div class="shrink-0 px-5 py-3 border-b border-zinc-800 bg-zinc-900/50 flex items-center gap-3">
 		<Copy size={18} class="text-amber-400 shrink-0" />
 		<h1 class="text-base font-semibold text-zinc-100">Duplicate Detection</h1>
-		<div class="ml-auto flex items-center gap-3">
+		<div class="flex gap-1">
+			{#each MODES as [key, label] (key)}
+				<button onclick={() => mode = key} aria-pressed={mode === key}
+					class="px-2.5 py-1.5 text-xs rounded whitespace-nowrap transition-colors {mode === key ? 'bg-zinc-700 text-zinc-100' : 'text-zinc-500 hover:text-zinc-200'}">{label}</button>
+			{/each}
+		</div>
+		<div class="ml-auto flex items-center gap-3" class:hidden={mode !== 'files'}>
 			{#if stats}
 				<span class="text-xs text-zinc-500">
 					{stats.hashed.toLocaleString()} / {stats.total.toLocaleString()} hashed
@@ -194,6 +205,11 @@
 		</div>
 	</div>
 
+	{#if mode !== 'files'}
+		{#if stats}
+			{#key mode}<LookAlikes view={mode} folders={stats.staging_folders} onOpen={(id) => lightboxPhotoId = id} />{/key}
+		{/if}
+	{:else}
 	<!-- Stats bar -->
 	{#if stats}
 		<div class="shrink-0 px-5 py-2 bg-zinc-900/30 border-b border-zinc-800/50 flex items-center gap-6 text-xs">
@@ -219,7 +235,8 @@
 			{:else}
 				<div class="flex flex-col items-center justify-center h-64 gap-3 text-zinc-500">
 					<Copy size={40} class="opacity-20 text-emerald-400" />
-					<p class="text-sm text-emerald-400">No duplicates found!</p>
+					<p class="text-sm text-emerald-400">No identical files.</p>
+					<p class="text-xs text-zinc-600">Resized, renamed or edited copies are under the other three tabs.</p>
 				</div>
 			{/if}
 		{:else}
@@ -289,6 +306,7 @@
 			{/if}
 		{/if}
 	</div>
+	{/if}
 </div>
 
 <!-- Auto-Clean review panel -->

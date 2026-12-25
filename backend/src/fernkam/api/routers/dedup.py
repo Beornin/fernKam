@@ -1,4 +1,5 @@
-"""Duplicate detection: sha256 hash computation + duplicate group listing."""
+"""Duplicate detection: identical files (sha256), and pictures that only look the same (another
+size, name, format or date; cropped, brightened or screenshotted: services/lookalikes.py)."""
 from __future__ import annotations
 
 import asyncio
@@ -6,16 +7,17 @@ import hashlib
 import logging
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import select, text, update as sa_update
 
 from fernkam.background import spawn
 from fernkam.sql_util import in_ids
 from fernkam.api.deps import DB
 from fernkam.config import get_settings
-from fernkam.db.models.photos import Photo, Tag
+from fernkam.db.models.photos import Photo
 from fernkam.services.photo_query import in_album
 
 logger = logging.getLogger(__name__)
@@ -304,7 +306,296 @@ async def dedup_stats(db: DB) -> dict:
         "total": row.total,
         "duplicate_groups": dup_row,
         "wasted_bytes": int(wasted_row or 0),
+        "staging_folders": get_settings().prep_folders,
     }
+
+
+# ── pictures that only look the same ────────────────────────────────────────
+# services/lookalikes.py does the comparing. Here: the task, what each view shows, and the bin.
+
+View = Literal["staging", "incoming", "library"]
+
+
+def _side(view: str, kept: bool, album_path: str) -> bool:
+    """Does a photo in this folder belong in this view, as the one kept or as a copy?"""
+    staged = get_settings().is_prep(album_path)
+    if view == "incoming":
+        return staged != kept   # the one kept is filed, the copies are in staging
+    return staged == (view == "staging")
+
+
+async def _scan_staging(say, cancelled) -> bool:
+    """Catalogue what was just dropped into the staging folders. False if cancelled."""
+    from fernkam.api.routers.sync.library import start_library_scan
+    from fernkam.task_manager import TaskConflict, task_manager
+
+    for folder in get_settings().prep_folders:
+        if not (Path(get_settings().library_root) / folder).is_dir():
+            continue
+        await say(f"Reading {folder} for new files…", 0, 0)
+        while True:
+            try:
+                scan_id = await start_library_scan(folder, f"Scanning {folder} before looking for copies")
+                break
+            except TaskConflict:   # another job is changing files: wait for it
+                if await cancelled():
+                    return False
+                await asyncio.sleep(3)
+        while (scan := await task_manager.get_task(scan_id)) and scan.status == "running":
+            if await cancelled():
+                return False
+            await asyncio.sleep(1)
+        if scan and scan.status != "completed":   # carrying on would call unread files "no copies"
+            raise RuntimeError(f"Reading {folder} didn't finish ({scan.status}). Try again.")
+    return True
+
+
+@router.post("/visual/check", response_model=dict)
+async def visual_check(what: Literal["staging", "library"] = Query(...)) -> dict:
+    """Background task. "staging" reads the staging folders for new files, then looks for copies
+    inside them and against everything else; "library" looks for copies among everything else."""
+    from fernkam.db.session import async_session_factory as _factory
+    from fernkam.services import lookalikes
+    from fernkam.task_manager import task_manager
+
+    if any(t.task_type == "visual_duplicates" for t in await task_manager.get_running_tasks()):
+        raise HTTPException(409, "A check for copies is already running.")
+    task_id = await task_manager.create_task("visual_duplicates", "Looking for copies…")
+
+    async def cancelled() -> bool:
+        return bool((t := await task_manager.get_task(task_id)) and t.status == "cancelled")
+
+    async def say(message: str, done: int, total: int) -> None:
+        await task_manager.update_task(task_id, message=message, progress={"done": done, "total": total})
+
+    async def _run() -> None:
+        try:
+            if what == "staging" and not await _scan_staging(say, cancelled):
+                return
+            found = await lookalikes.check(_factory, what, say, cancelled)
+            if found is None:
+                return
+            lookalikes.save(found)
+            await task_manager.update_task(
+                task_id, status="completed",
+                message="Copies found: " + ", ".join(
+                    f"{sum(len(g['extras']) for g in v['groups']):,} ({name})" for name, v in found.items()))
+        except Exception as exc:
+            logger.exception("looking for copies failed")
+            await task_manager.update_task(task_id, status="failed", message=str(exc))
+
+    spawn(_run())
+    return {"task_id": task_id, "status": "started"}
+
+
+@router.get("/visual", response_model=dict)
+async def visual_results(db: DB, view: View = Query(...)) -> dict:
+    """The last check's groups for one view, without what has since been binned or moved away."""
+    from fernkam.services import lookalikes
+
+    data = lookalikes.load().get(view)
+    if not data:
+        return {"view": view, "checked_at": None, "checked": 0, "groups": []}
+    ids = [i for g in data["groups"] for i in (g["keep"], *(e[0] for e in g["extras"]))]
+    rows = {r.id: {"id": r.id, "filename": r.filename, "album_path": r.album_path,
+                   "taken_at": r.taken_at.isoformat() if r.taken_at else None,
+                   "file_size": r.file_size, "width": r.width, "height": r.height,
+                   "media_type": r.media_type}
+            for r in await db.execute(
+                select(Photo.id, Photo.filename, Photo.album_path, Photo.taken_at,
+                       Photo.file_size, Photo.width, Photo.height, Photo.media_type)
+                .where(in_ids(Photo.id, ids), Photo.status == 1))}
+    groups = []
+    for g in data["groups"]:
+        keep = rows.get(g["keep"])
+        extras = [{**rows[i], "kind": kind, "why": why, "score": score}
+                  for i, kind, why, score in g["extras"]
+                  if i in rows and _side(view, False, rows[i]["album_path"])]
+        if keep and extras and _side(view, True, keep["album_path"]):
+            groups.append({"keep": keep, "extras": extras})
+    # groups with a sure copy first, then by where the kept one is
+    groups.sort(key=lambda g: (all(e["kind"] == "check" for e in g["extras"]),
+                               g["keep"]["album_path"], g["keep"]["filename"]))
+    return {"view": view, "checked_at": data["checked_at"], "checked": data["checked"], "groups": groups}
+
+
+class Copies(BaseModel):
+    view: View
+    ids: list[int] = Field(min_length=1)
+
+
+@router.post("/visual/trash", response_model=dict)
+async def visual_trash(req: Copies, db: DB) -> dict:
+    """Move chosen copies from the last check to the Recycle Bin, as a background task. Every group
+    keeps at least one, `incoming` only ever removes staging copies, and ratings and tags move to
+    what stays."""
+    from fernkam.db.session import async_session_factory as _factory
+    from fernkam.services import lookalikes
+    from fernkam.task_manager import task_manager
+    from fernkam.thumbnails import photo_disk_path
+
+    if not Path(get_settings().library_root).is_dir():
+        raise HTTPException(409, "The library folder isn't available. Is its drive connected?")
+    wanted = set(req.ids)
+    found = (lookalikes.load().get(req.view) or {}).get("groups", [])
+    touched = [m for g in found
+               if wanted.intersection(m := [g["keep"], *(e[0] for e in g["extras"])])]
+    ids = [i for members in touched for i in members]
+    if wanted - set(ids):
+        raise HTTPException(400, "Those aren't copies from the last check. Check again.")
+    rows = {r.id: r for r in await db.execute(
+        select(Photo.id, Photo.album_path, Photo.filename, Photo.rating, Photo.color_label,
+               Photo.title, Photo.caption).where(in_ids(Photo.id, ids), Photo.status == 1))}
+    if not all(i in rows and _side(req.view, False, rows[i].album_path) for i in wanted):
+        raise HTTPException(400, "Some of those have moved or gone since the check. Check again.")
+    tags = await _tags_of(db, ids)
+    groups = []
+    for members in touched:
+        keeper = rows.get(members[0])
+        if not keeper or not _side(req.view, True, keeper.album_path):
+            raise HTTPException(400, "A picture that was to be kept has moved or gone. Check again.")
+        stays = [rows[i] for i in members if i in rows and i not in wanted
+                 and photo_disk_path(rows[i].album_path, rows[i].filename).exists()]
+        if not stays:
+            raise HTTPException(400, "Keep at least one picture of every group.")
+        if stays[0].id == keeper.id:
+            stays = [keeper]   # ratings and tags go to the one kept
+        doomed = [rows[i] for i in members if i in wanted]
+        groups.append({"keep": [{"id": p.id} for p in stays], "delete": [{"id": p.id} for p in doomed],
+                       "merge": _merged(stays, doomed, tags)})
+
+    task_id = await task_manager.create_task(
+        "dedup_trash", f"Moving {len(wanted):,} copies to the Recycle Bin…")
+
+    async def _run() -> None:
+        try:
+            async with _factory() as bg_db:
+                await _bin_copies(bg_db, groups, task_id)
+        except Exception as exc:
+            logger.exception("moving copies to the Recycle Bin failed")
+            await task_manager.update_task(task_id, status="failed", message=str(exc))
+
+    spawn(_run())
+    return {"task_id": task_id, "status": "started"}
+
+
+# ── removing copies (shared with auto-clean) ────────────────────────────────
+
+async def _tags_of(db, ids: list[int]) -> dict[int, dict[int, str]]:
+    """{photo id: {tag id: tag name}}"""
+    tags: dict[int, dict[int, str]] = {}
+    if ids:
+        for r in await db.execute(text(
+                "SELECT pt.photo_id, t.id, t.name FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id "
+                "WHERE pt.photo_id = ANY(:ids)"), {"ids": ids}):
+            tags.setdefault(r.photo_id, {})[r.id] = r.name
+    return tags
+
+
+def _merged(keepers: list, doomed: list, tags: dict[int, dict[int, str]]) -> dict:
+    """Metadata to put on every surviving copy before deleting — never silently lose a
+    rating/label/tag because it landed on the copy that goes."""
+    everyone = keepers + doomed
+    theirs = {tag: name for p in everyone for tag, name in tags.get(p.id, {}).items()}
+    return {
+        "rating": max(p.rating for p in everyone),
+        "color_label": next((p.color_label for p in everyone if p.color_label), None),
+        "title": next((p.title for p in everyone if p.title), None),
+        "caption": next((p.caption for p in everyone if p.caption), None),
+        "tags": sorted(theirs.values()),
+        "tag_ids": sorted(theirs),
+    }
+
+
+async def _bin_copies(bg_db, groups: list[dict], task_id: str) -> None:
+    """Merge each group's metadata onto what stays, then move the rest to the Recycle Bin and
+    finish the task. A group is {"keep": [{"id"}], "delete": [{"id"}], "merge": _merged(...)}."""
+    from fernkam.task_manager import task_manager
+    from fernkam.thumbnails import photo_disk_path
+
+    total = sum(len(g["delete"]) for g in groups)
+    deleted = merged_photos = errors = freed_bytes = 0
+
+    # ── Phase 1: merge metadata onto survivors (batched) ──
+    for group in groups:
+        keep_ids = [k["id"] for k in group["keep"]]
+        if not keep_ids:
+            continue
+        merge = group["merge"]
+        upd: dict = {}
+        if merge["rating"] is not None:
+            upd["rating"] = merge["rating"]
+        if merge["color_label"]:
+            upd["color_label"] = merge["color_label"]
+        if merge["title"]:
+            upd["title"] = merge["title"]
+        if merge["caption"]:
+            upd["caption"] = merge["caption"]
+        if upd:
+            await bg_db.execute(
+                sa_update(Photo).where(in_ids(Photo.id, keep_ids)).values(**upd)
+            )
+            merged_photos += len(keep_ids)
+
+    tag_pairs = [{"pid": k["id"], "tid": tag}
+                 for g in groups for k in g["keep"] for tag in g["merge"]["tag_ids"]]
+    if tag_pairs:
+        await bg_db.execute(text(
+            "INSERT INTO photo_tags (photo_id, tag_id) VALUES (:pid, :tid) ON CONFLICT DO NOTHING"
+        ), tag_pairs)
+    await bg_db.commit()
+
+    # ── Phase 2: trash each redundant copy ──
+    loop = asyncio.get_event_loop()
+    touched_stacks: set[int] = set()
+    for group in groups:
+        for cand in group["delete"]:
+            row = (await bg_db.execute(
+                select(Photo).where(Photo.id == cand["id"])
+            )).scalar_one_or_none()
+            if not row:
+                continue
+            src = photo_disk_path(row.album_path, row.filename)
+            try:
+                if src.exists():
+                    from send2trash import send2trash
+                    await loop.run_in_executor(None, send2trash, str(src))
+                await bg_db.execute(
+                    sa_update(Photo).where(Photo.id == row.id).values(status=0)
+                )
+                await bg_db.commit()
+                deleted += 1
+                freed_bytes += row.file_size or 0
+                if row.stack_id:
+                    touched_stacks.add(row.stack_id)
+            except Exception as exc:
+                logger.warning("trash failed for %s: %s", src, exc)
+                errors += 1
+
+            if (deleted + errors) % 25 == 0:
+                await task_manager.update_task(
+                    task_id,
+                    message=f"Cleaned {deleted}/{total} ({errors} errors)…",
+                    progress={"done": deleted + errors, "total": total},
+                )
+
+    if touched_stacks:
+        from fernkam.services.stacks import refresh_stacks
+        await refresh_stacks(bg_db, list(touched_stacks))
+
+    await task_manager.update_task(
+        task_id, status="completed",
+        message=(
+            f"Done: {deleted} duplicate file(s) trashed, "
+            f"{merged_photos} kept-copy update(s) applied, "
+            f"{errors} errors ({freed_bytes:,} bytes freed)."
+        ),
+        progress={"done": deleted + errors, "total": total,
+                  "deleted": deleted, "errors": errors, "freed_bytes": freed_bytes},
+    )
+    if deleted:
+        from fernkam.api.routers.sync.library import bump_library_version
+        bump_library_version()
 
 
 # ── folder-priority auto-clean ──────────────────────────────────────────────
@@ -351,15 +642,7 @@ async def _compute_auto_clean_plan(db) -> dict:
         """), {"ids": all_ids})).fetchall()
         confirmed_face_counts = {r.photo_id: r.confirmed_count for r in rows}
 
-    tag_names_by_photo: dict[int, set] = {}
-    if all_ids:
-        rows = (await db.execute(text("""
-            SELECT pt.photo_id, t.name FROM photo_tags pt
-            JOIN tags t ON t.id = pt.tag_id
-            WHERE pt.photo_id = ANY(:ids)
-        """), {"ids": all_ids})).fetchall()
-        for r in rows:
-            tag_names_by_photo.setdefault(r.photo_id, set()).add(r.name)
+    tags = await _tags_of(db, all_ids)
 
     by_sha: dict[str, list] = {}
     for r in photo_rows:
@@ -401,21 +684,6 @@ async def _compute_auto_clean_plan(db) -> dict:
         if not delete_list:
             continue
 
-        # Metadata to propagate onto every surviving copy before deleting —
-        # never silently lose a rating/label/tag because it landed on the
-        # copy that happened to be sorted into the lower-priority folder.
-        merged_rating = max([k.rating for k in keepers] + [c.rating for c in delete_list])
-        merged_color = next((k.color_label for k in keepers if k.color_label), None)
-        if merged_color is None:
-            merged_color = next((c.color_label for c in delete_list if c.color_label), None)
-        merged_title = next((k.title for k in keepers if k.title), None) \
-            or next((c.title for c in delete_list if c.title), None)
-        merged_caption = next((k.caption for k in keepers if k.caption), None) \
-            or next((c.caption for c in delete_list if c.caption), None)
-        merged_tags: set = set()
-        for p in keepers + delete_list:
-            merged_tags |= tag_names_by_photo.get(p.id, set())
-
         total_delete += len(delete_list)
         total_bytes += sum((c.file_size or 0) for c in delete_list)
 
@@ -431,13 +699,7 @@ async def _compute_auto_clean_plan(db) -> dict:
                  "file_size": c.file_size, "media_type": c.media_type, "tier": tiers[c.id]}
                 for c in delete_list
             ],
-            "merge": {
-                "rating": merged_rating,
-                "color_label": merged_color,
-                "title": merged_title,
-                "caption": merged_caption,
-                "tags": sorted(merged_tags),
-            },
+            "merge": _merged(keepers, delete_list, tags),
         })
 
     return {
@@ -465,120 +727,23 @@ async def auto_clean_apply() -> dict:
     """
     from fernkam.task_manager import task_manager
     from fernkam.db.session import async_session_factory as _factory
-    from fernkam.thumbnails import photo_disk_path
 
     task_id = await task_manager.create_task(
         "dedup_auto_clean", "Computing duplicate auto-clean plan…"
     )
 
     async def _run() -> None:
-        deleted = 0
-        merged_photos = 0
-        errors = 0
-        freed_bytes = 0
         try:
             async with _factory() as bg_db:
                 plan = await _compute_auto_clean_plan(bg_db)
-                groups = plan["groups"]
-                total = sum(len(g["delete"]) for g in groups)
-                if not total:
+                if plan["total_delete_count"]:
+                    await _bin_copies(bg_db, plan["groups"], task_id)
+                else:
                     await task_manager.update_task(
                         task_id, status="completed",
                         message="Nothing to clean — no duplicate group currently matches the folder-priority rule.",
                         progress={"done": 0, "total": 0},
                     )
-                    return
-
-                # ── Phase 1: merge metadata onto survivors (batched) ──
-                for group in groups:
-                    keep_ids = [k["id"] for k in group["keep"]]
-                    if not keep_ids:
-                        continue
-                    merge = group["merge"]
-                    upd: dict = {}
-                    if merge["rating"] is not None:
-                        upd["rating"] = merge["rating"]
-                    if merge["color_label"]:
-                        upd["color_label"] = merge["color_label"]
-                    if merge["title"]:
-                        upd["title"] = merge["title"]
-                    if merge["caption"]:
-                        upd["caption"] = merge["caption"]
-                    if upd:
-                        await bg_db.execute(
-                            sa_update(Photo).where(in_ids(Photo.id, keep_ids)).values(**upd)
-                        )
-                        merged_photos += len(keep_ids)
-
-                all_tag_names = {name for g in groups for name in g["merge"]["tags"]}
-                if all_tag_names:
-                    tag_name_to_id = dict((await bg_db.execute(
-                        select(Tag.name, Tag.id).where(Tag.name.in_(all_tag_names))
-                    )).all())
-                    tag_pairs = [
-                        {"pid": pid, "tid": tag_name_to_id[name]}
-                        for g in groups
-                        for name in g["merge"]["tags"] if name in tag_name_to_id
-                        for pid in (k["id"] for k in g["keep"])
-                    ]
-                    if tag_pairs:
-                        await bg_db.execute(text(
-                            "INSERT INTO photo_tags (photo_id, tag_id) VALUES (:pid, :tid) "
-                            "ON CONFLICT DO NOTHING"
-                        ), tag_pairs)
-                await bg_db.commit()
-
-                # ── Phase 2: trash each redundant copy ──
-                loop = asyncio.get_event_loop()
-                touched_stacks: set[int] = set()
-                for group in groups:
-                    for cand in group["delete"]:
-                        row = (await bg_db.execute(
-                            select(Photo).where(Photo.id == cand["id"])
-                        )).scalar_one_or_none()
-                        if not row:
-                            continue
-                        src = photo_disk_path(row.album_path, row.filename)
-                        try:
-                            if src.exists():
-                                from send2trash import send2trash
-                                await loop.run_in_executor(None, send2trash, str(src))
-                            await bg_db.execute(
-                                sa_update(Photo).where(Photo.id == row.id).values(status=0)
-                            )
-                            await bg_db.commit()
-                            deleted += 1
-                            freed_bytes += row.file_size or 0
-                            if row.stack_id:
-                                touched_stacks.add(row.stack_id)
-                        except Exception as exc:
-                            logger.warning("auto-clean trash failed for %s: %s", src, exc)
-                            errors += 1
-
-                        if (deleted + errors) % 25 == 0:
-                            await task_manager.update_task(
-                                task_id,
-                                message=f"Cleaned {deleted}/{total} ({errors} errors)…",
-                                progress={"done": deleted + errors, "total": total},
-                            )
-
-                if touched_stacks:
-                    from fernkam.services.stacks import refresh_stacks
-                    await refresh_stacks(bg_db, list(touched_stacks))
-
-                await task_manager.update_task(
-                    task_id, status="completed",
-                    message=(
-                        f"Done: {deleted} duplicate file(s) trashed, "
-                        f"{merged_photos} kept-copy update(s) applied, "
-                        f"{errors} errors ({freed_bytes:,} bytes freed)."
-                    ),
-                    progress={"done": deleted + errors, "total": total,
-                              "deleted": deleted, "errors": errors, "freed_bytes": freed_bytes},
-                )
-                if deleted:
-                    from fernkam.api.routers.sync.library import bump_library_version
-                    bump_library_version()
         except Exception as exc:
             logger.exception("auto-clean task failed")
             await task_manager.update_task(task_id, status="failed", message=str(exc))

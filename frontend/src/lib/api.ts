@@ -175,6 +175,26 @@ export interface DedupPhoto {
   tier: number; // 0 = staging (AB_TO_SORT/AC_SORTED), 1 = archive (Ordered by Dates), 2 = special/manually-organized folder
 }
 
+/** Copies by picture: inside the staging folders, staging against the library, inside the library. */
+export type CopyView = 'staging' | 'incoming' | 'library';
+
+export interface CopyPhoto {
+  id: number;
+  filename: string;
+  album_path: string;
+  taken_at: string | null;
+  file_size: number | null;
+  width: number | null;
+  height: number | null;
+  media_type: string;
+}
+
+/** Looks like the one kept (score 1 is the same picture). Anything but 'check' loses nothing when
+ * removed; 'check' says why it might. */
+export type CopyExtra = CopyPhoto & { kind: 'identical' | 'same' | 'smaller' | 'check'; why: string; score: number };
+
+export interface CopyGroup { keep: CopyPhoto; extras: CopyExtra[] }
+
 export interface DedupAutoCleanGroup {
   sha256: string;
   keep: DedupPhoto[];
@@ -791,7 +811,14 @@ export const api = {
         .then(r => { if (!r.ok) throw new Error(`${r.status}`); return r.json() as Promise<{ task_id: string; status: string }>; }),
   },
   dedup: {
-    stats: () => get<{ hashed: number; unhashed: number; total: number; duplicate_groups: number; wasted_bytes: number }>('/api/dedup/stats'),
+    stats: () => get<{ hashed: number; unhashed: number; total: number; duplicate_groups: number; wasted_bytes: number; staging_folders: string[] }>('/api/dedup/stats'),
+    visualCheck: (what: 'staging' | 'library') =>
+      fetch(`/api/dedup/visual/check?what=${what}`, { method: 'POST' }).then(r => okJson<{ task_id: string }>(r)),
+    visual: (view: CopyView) =>
+      get<{ checked_at: string | null; checked: number; groups: CopyGroup[] }>('/api/dedup/visual', { view }),
+    visualTrash: (view: CopyView, ids: number[]) =>
+      fetch('/api/dedup/visual/trash', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ view, ids }) })
+        .then(r => okJson<{ task_id: string }>(r)),
     computeHashes: (params?: { limit?: number }) =>
       fetch('/api/dedup/compute-hashes' + (params?.limit ? `?limit=${params.limit}` : ''), { method: 'POST' }).then(r => {
         if (!r.ok) throw new Error(`${r.status}`);

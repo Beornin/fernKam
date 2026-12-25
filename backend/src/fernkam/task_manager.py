@@ -41,6 +41,7 @@ FILE_MUTATING_TASKS = frozenset({
     "workflow_sorting",
     "workflow_remove_nonkeep_raw",
     "workflow_move_raws",
+    "dedup_trash",
 })
 
 # Tasks that saturate the GPU. Two at once (two model indexes, say)
