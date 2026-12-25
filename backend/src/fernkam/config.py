@@ -42,15 +42,7 @@ class Settings(BaseSettings):
     ffmpeg_path: str = ""
     exiftool_path: str = ""
 
-    # Face matching thresholds. Every field in this class is read from the env
-    # var of the same name, upper-cased, with no prefix — e.g. SUGGEST_THRESH.
-    # The auto-confirm threshold and k-NN margin are not here: they come from
-    # the face sensitivity slider on the Settings page (faces/_helpers.py).
-    suggest_thresh: float = 0.5        # SUGGEST_THRESH
-
-    # k-NN voting for auto-confirm sweep
-    knn_k: int = 15                    # KNN_K: confirmed neighbours per face
-    knn_min_votes: int = 2             # KNN_MIN_VOTES: min votes for top person
+    # Every field in this class is read from the env var of the same name, upper-cased, with no prefix.
 
     # Detection quality gate (0 = disabled)
     min_det_score: float = 0.5         # MIN_DET_SCORE

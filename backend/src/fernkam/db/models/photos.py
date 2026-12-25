@@ -23,7 +23,7 @@ from sqlalchemy import (
     func,
     types,
 )
-from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 try:
@@ -284,15 +284,18 @@ class Face(Base):
     # Laplacian variance of the face crop — proxy for sharpness (higher = sharper)
     blur_score: Mapped[Optional[float]] = mapped_column(Numeric(8, 2), nullable=True)
 
-    # Best match score against all confirmed faces (0.0-1.0)
+    # How sure the matcher is of the saved name, 0-1 (face_match.py); on faces confirmed before
+    # 2026-12-25, how alike the closest confirmed face was
     best_match_score: Mapped[Optional[float]] = mapped_column(Numeric(5, 4))
 
-    # Who set status='confirmed': 'manual' (a person picked it) or 'auto' (the
-    # sweep/cluster-auto-assign/similar-propagation did it without human review).
-    # Null for faces that have never been confirmed.
+    # Who set status='confirmed': 'manual' (a person picked it) or 'auto' (the matcher
+    # did it without human review). Null for faces that have never been confirmed.
     confirmed_by: Mapped[Optional[str]] = mapped_column(String(16))
+    # When the matcher did (null: you did, or it was before 2026-12-25)
+    auto_confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
-
+    # People you said it is not ("Not them"): never offered for it again
+    not_person_ids: Mapped[Optional[list[int]]] = mapped_column(ARRAY(Integer))
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -303,27 +306,6 @@ class Face(Base):
         Index("ix_faces_photo_id", "photo_id"),
         Index("ix_faces_person_tag_id", "person_tag_id"),
         Index("ix_faces_status", "status"),
-    )
-
-
-class PersonCentroid(Base):
-    """Per-person mean embedding (centroid) for fast ranked suggestions."""
-    __tablename__ = "person_centroids"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    person_tag_id: Mapped[int] = mapped_column(
-        ForeignKey("tags.id", ondelete="CASCADE"), nullable=False
-    )
-    label: Mapped[int] = mapped_column(SmallInteger, default=0)  # sub-cluster index
-    embedding_v: Mapped[Optional[list[float]]] = mapped_column(
-        Vector(512) if Vector is not None else LargeBinary,
-        nullable=True,
-    )
-    face_count: Mapped[int] = mapped_column(Integer, default=0)
-    built_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-    __table_args__ = (
-        UniqueConstraint("person_tag_id", "label", name="uq_person_centroids_ptid_label"),
     )
 
 

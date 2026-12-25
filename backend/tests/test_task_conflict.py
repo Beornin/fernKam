@@ -56,7 +56,7 @@ async def main() -> None:
     # The ones that touch files must exclude each other, in both directions.
     assert FILE_MUTATING_TASKS == {
         "scan_library", "workflow_sorting",
-        "workflow_remove_nonkeep_raw", "workflow_move_raws",
+        "workflow_remove_nonkeep_raw", "workflow_move_raws", "dedup_trash",
     }, FILE_MUTATING_TASKS
 
     for busy in sorted(FILE_MUTATING_TASKS):

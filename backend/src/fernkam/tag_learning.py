@@ -30,6 +30,10 @@ the same stacking, so each tag learns how much its context matters: a lot
 for a migrant species, nothing for "Sunset". They re-score candidates; only
 image models can find them.
 
+Species are the exception. Once 200 photos have an approved one, they are
+learned all together (species_match): one answer per photo, not a yes or no per
+tag. Tags above them (Birds, Herons) are still learned here.
+
 Vectors are unit length, so ranking photos by one expert's w·x is ranking by
 cosine to w, and each model's HNSW index finds its best candidates directly.
 Candidates from every model are pooled and scored by the whole ensemble.
@@ -69,6 +73,7 @@ from sqlalchemy import text
 
 from fernkam import embed_index as ei
 from fernkam import photo_context as pc
+from fernkam import species_match
 from fernkam import species_range as sr
 
 logger = logging.getLogger(__name__)
@@ -502,7 +507,7 @@ async def train_tag(db, tag_id: int) -> Optional[dict]:
     the tag has too few approved photos with vectors. Commits."""
     tag = (await db.execute(text(
         "SELECT path::text, is_person, is_fact FROM tags WHERE id = :t"), {"t": tag_id})).first()
-    if not tag or tag.is_person or tag.is_fact:
+    if not tag or tag.is_person or tag.is_fact or await species_match.answers_for(db, tag_id):
         return None
     image_spaces = await ei.active_spaces(db)
     if not image_spaces:
@@ -630,11 +635,15 @@ async def train_tag(db, tag_id: int) -> Optional[dict]:
 
 async def retrain_if_due(db, tag_id: int) -> Optional[dict]:
     """Retrain after RETRAIN_EVERY new labels, or once a tag first has
-    MIN_POSITIVES approved photos."""
+    MIN_POSITIVES approved photos. A species is learned with all the others, from every label."""
+    if await species_match.answers_for(db, tag_id):
+        species_match.refresh_soon()
+        return None
     row = (await db.execute(text("""
         SELECT t.path::text AS path, m.labels_at_train
-        FROM tags t LEFT JOIN tag_models m ON m.tag_id = t.id WHERE t.id = :t
-    """), {"t": tag_id})).first()
+        FROM tags t LEFT JOIN tag_models m ON m.tag_id = t.id
+        WHERE t.id = :t AND (m.tag_id IS NOT NULL OR EXISTS (SELECT 1 FROM photo_tags own WHERE own.tag_id = t.id))
+    """), {"t": tag_id})).first()   # not one you never apply itself, such as Wildlife (trainable_tags)
     if not row:
         return None
     n_pos, n_neg = await label_counts(db, row.path)
@@ -647,14 +656,15 @@ async def retrain_if_due(db, tag_id: int) -> Optional[dict]:
 
 async def trainable_tags(db) -> list[int]:
     """Tags the user applies directly with at least MIN_POSITIVES approved
-    photos (counting descendants), most-approved first."""
-    rows = (await db.execute(text("""
+    photos (counting descendants), most-approved first. Not the species, which species_match learns."""
+    own = f"AND NOT ({species_match.SPECIES})" if await species_match.in_use(db) else ""
+    rows = (await db.execute(text(f"""
         SELECT t.id, count(DISTINCT pt.photo_id) AS n
         FROM tags t
         JOIN tags d ON d.path <@ t.path
         JOIN photo_tags pt ON pt.tag_id = d.id AND pt.verified_at IS NOT NULL
         WHERE NOT t.is_person AND NOT t.is_fact
-          AND EXISTS (SELECT 1 FROM photo_tags own WHERE own.tag_id = t.id)
+          AND EXISTS (SELECT 1 FROM photo_tags own WHERE own.tag_id = t.id) {own}
         GROUP BY t.id
         HAVING count(DISTINCT pt.photo_id) >= :min
         ORDER BY n DESC

@@ -38,9 +38,16 @@ database and to your files.
   untagged ones. It uses CLIP image embeddings in pgvector with an HNSW index. The same index
   finds visually similar photos and near-duplicates, and suggests tags for untagged photos
   based on the tags you have approved.
-- **Faces**: detection and recognition with InsightFace (`buffalo_l`), on the GPU when one is
-  available. Includes auto-confirm with a sensitivity slider, clustering of unknown faces so a
-  whole group can be named at once, and a review queue.
+- **Faces**: found with InsightFace (`buffalo_l`), on the GPU when one is available, and matched by
+  what fernKam learns from the faces you have named: how alike they are, but also when and where the
+  photo was taken and how clear the face is. It says how sure it is, names the surest by itself (you
+  set how sure) and can answer "no one you know". **Face Review** lists everyone with every face that
+  could be them, to confirm many at a time: drag to select, see each face in its whole photo, take all
+  above a sureness. People you haven't named come in groups, one name for all.
+- **Wildlife Review**: the same for species. Photos without one are listed under the species they look
+  like, learned from the photos you have approved (BioCLIP 2) and shown beside them; approve many at a
+  time. Approved photos that look like another species are listed too, and the ones you correct can
+  be moved to the right species' folder together.
 - **Tag Review**: tags work like faces. Tags read from files start
   unverified, and you check them one tag at a time: click the wrong photos, press Enter to
   approve the rest. Once a tag has 8 approved photos, fernKam learns it from your decisions
@@ -199,15 +206,15 @@ A good first session, once the first scan is done:
 1. **Look around.** **Albums** mirrors your folders, **Timeline** and **Map** show when and
    where, **Search** finds text, camera and lens, and **Find anything** (Ctrl+K) jumps to names and
    finds photos by description ("heron in flight") once the search index is built.
-2. **People.** **Face Review** shows the faces found. Name a few photos of each person; fernKam
-   then suggests that person elsewhere, and auto-confirm (with a sensitivity slider) takes the
-   confident ones. Unknown faces are clustered, so a whole group can be named at once.
+2. **People.** On **Face Review**, start with **Unknown faces**: people you haven't named, one group
+   each, whoever turns up on the most days first. fernKam then suggests them elsewhere and names the
+   surest by itself (**Settings** says how sure). **Everyone** is the quickest way through the rest.
 3. **Tags.** Tags already in your files arrive *unverified*. On **Tag Review**, pick a tag,
    click the photos that are wrong and press Enter to approve the rest. After 8 approvals a tag
    learns and starts suggesting itself on other photos. [Tag Review models](#tag-review-models)
-   makes the suggestions much better.
-4. **Save to the files.** Your edits live in the catalogue first. Single hand edits write
-   themselves to the file a few seconds later; after bulk work (Tag Review, auto-confirm), run
+   makes the suggestions much better. Species have a page of their own, **Wildlife**.
+4. **Save to the files.** Your edits live in the catalogue first. Hand edits write themselves to the
+   file a few seconds later; after bulk work (more than 50 photos at once), run
    **Maintenance → DB → Files**. Other programs then see the same tags, ratings and faces.
 5. **A new shoot** (optional; the [library layout](#library-layout-optional) below): copy the
    card into `AA_RAW/<shoot>/`, open it and press **Cull**, then **Workflows → Remove Non-Keep
@@ -250,7 +257,7 @@ optional, runs locally, and is managed from **Tag Review → Models**. With a 24
 2. **SigLIP 2 (512 px)**: **Install and index** (1.7 GB). Or from `backend/`:
    `uv run fernkam download-model siglip2_512 --text`, then **Index library** in the panel.
    The 384 px and base versions are there too, for smaller GPUs or a CPU.
-3. **BioCLIP 2** (wildlife): **Build and index**. It exists only as PyTorch weights, so it is
+3. **BioCLIP 2** (wildlife; Wildlife Review needs it): **Build and index**. It exists only as PyTorch weights, so it is
    exported to ONNX once, in a throwaway environment that uv creates (PyTorch never enters
    fernKam's own). This downloads PyTorch and the ~1.7 GB checkpoint. From a terminal:
 
@@ -444,6 +451,8 @@ fernKam/
   photos into the library first, then import that folder.
 - **Tag Review suggests nothing**: a tag needs 8 approved photos that an image model has
   indexed. Before that, use **Find by name** (needs CLIP indexed, or a model's text tower).
+- **Wildlife Review is empty**: it needs BioCLIP 2 indexed and 200 photos with an approved species, of
+  ten species or more. Filing shoots into species folders gets you there quickest.
 - **BioCLIP 2 build fails**: run the export command in a terminal to see why. It needs `uv` on
   `PATH` and internet access to PyPI and Hugging Face. **Build and index** only appears when
   the server can find `uv`.

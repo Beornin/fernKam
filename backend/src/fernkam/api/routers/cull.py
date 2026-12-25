@@ -21,7 +21,7 @@ from typing import Optional
 from fastapi import APIRouter, Body, HTTPException, Query
 from sqlalchemy import text
 
-from fernkam import auto_write
+from fernkam import auto_write, species_match
 from fernkam.api.deps import DB
 from fernkam.api.routers.tags import create_tag
 from fernkam.background import spawn
@@ -31,11 +31,7 @@ from fernkam.workflows.export_web import IMAGES, _key, _match_key, core_stem, fo
 
 router = APIRouter()
 
-# A species tag: Wildlife.<group>.<species ...>, not a fact tag, and not a sub-group such as
-# Woodpeckers or Rattlesnakes (a tag with species under it).
-# ponytail: "no children" is the test; a species given subspecies tags would stop counting as one.
-_SPECIES = ("t.path <@ 'Wildlife' AND nlevel(t.path) >= 3 AND NOT t.is_fact "
-            "AND NOT EXISTS (SELECT 1 FROM tags c WHERE c.parent_id = t.id)")
+_SPECIES = species_match.SPECIES
 _SUBDIRS = ("", "jpg", "RAW", "dng")          # where a photo's versions live, beside it or below
 _EXT = re.compile(r"(\.[A-Za-z0-9]{1,5})+$")  # ".NEF", ".NEF.dop", ".jpg.xmp"
 
@@ -87,6 +83,12 @@ def species_folder_of(album_path: str) -> Optional[str]:
         if folder_species(parts[i - 1]):
             return "/".join(parts[:i])
     return None
+
+
+def tree_of(species_folder: str, groups: list[str]) -> Optional[str]:
+    """The folder a species folder's group folder is in ("Archive/Birds/Owls/Barn Owl (Tyto alba)" -> "Archive")."""
+    parts = species_folder.split("/")[:-1]
+    return next(("/".join(parts[:i]) for i, p in enumerate(parts) if i and any(group_folder(g, [p]) == p for g in groups)), None)
 
 
 # ── Species picking ──────────────────────────────────────────────────────────
@@ -157,46 +159,17 @@ async def _todo_tag(db) -> int:
 
 @router.get("/photo/{photo_id}")
 async def photo_info(photo_id: int, db: DB) -> dict:
-    """What Cull mode shows beside a photo: its species, To do, and the species it looks like."""
-    from fernkam.embed_index import space
-    from fernkam.tag_learning import _hnsw_settings
-
+    """What Cull mode shows beside a photo: its species, To do, and until a species is approved those it looks like."""
     todo = await _todo_tag(db)
     tags = (await db.execute(text(f"""
         SELECT t.id, t.name, x.verified_at IS NOT NULL AS ok, t.id = :todo AS is_todo
         FROM photo_tags x JOIN tags t ON t.id = x.tag_id
         WHERE x.photo_id = :p AND (({_SPECIES}) OR t.id = :todo)"""), {"p": photo_id, "todo": todo})).all()
-    # Nearest photos that already have an approved species, by BioCLIP (it tells species apart),
-    # else CLIP; their species, weighted by closeness.
-    suggestions: list[dict] = []
-    for key in ("bioclip2", "clip"):
-        sp = space(key)
-        v = (await db.execute(text(sp.vector_sql()), {"ids": [photo_id]})).first()
-        if not v:
-            continue
-        # The 400 nearest of all photos, then the 40 nearest of those with an approved species: a
-        # filter inside the vector search made it check species per candidate (0.5 s, against 0.01 s).
-        # ponytail: a photo whose 400 nearest hold under 40 identified ones is guessed from fewer.
-        await _hnsw_settings(db, 200)
-        nb = (await db.execute(text(sp.nearest_sql(f"p.id <> {int(photo_id)}")), {"w": v[1], "k": 400})).all()
-        rows = (await db.execute(text(f"""
-            SELECT x.photo_id, t.id, t.name, g.name AS grp FROM photo_tags x JOIN tags t ON t.id = x.tag_id
-            JOIN tags g ON g.path = subpath(t.path, 0, 2)
-            WHERE x.photo_id = ANY(:ids) AND x.verified_at IS NOT NULL AND {_SPECIES}"""), {"ids": [r[0] for r in nb]})).all()
-        have = {r.photo_id for r in rows}
-        score = dict([(r[0], max(float(r[1]), 0.0)) for r in nb if r[0] in have][:40])
-        if not score:
-            continue
-        rows = [r for r in rows if r.photo_id in score]
-        weight: Counter = Counter()
-        names = {}
-        for r in rows:
-            weight[r.id] += score[r.photo_id]
-            names[r.id] = (r.name, r.grp)
-        total = sum(weight.values()) or 1
-        suggestions = [{"id": t, "name": names[t][0], "group": names[t][1], "share": round(w / total, 2)}
-                       for t, w in weight.most_common(6)]
-        break
+    known = any(t.ok and not t.is_todo for t in tags)
+    suggestions = [] if known else [dict(r._mapping) for r in (await db.execute(text(f"""
+        SELECT t.id, t.name, g.name AS "group", round(s.score::numeric, 2)::float8 AS sure
+        FROM tag_suggestions s JOIN tags t ON t.id = s.tag_id JOIN tags g ON g.path = subpath(t.path, 0, 2)
+        WHERE s.photo_id = :p AND s.source = 'model' AND {_SPECIES} ORDER BY s.score DESC LIMIT 6"""), {"p": photo_id})).all()]
     return {"todo_tag_id": todo, "todo": any(t.is_todo for t in tags),
             "species": [{"id": t.id, "name": t.name, "approved": t.ok} for t in tags if not t.is_todo],
             "suggestions": suggestions}
@@ -240,18 +213,20 @@ async def set_tag(db: DB, photo_ids: list[int] = Body(...), tag_id: Optional[int
     await db.execute(text("UPDATE photos SET file_sync_dirty = true WHERE id = ANY(:ids)"), {"ids": ids})
     await db.commit()
     auto_write.queue(ids)
+    species_match.refresh_soon()   # one more photo to learn the species from
     return {"photos": ids}
 
 
 # ── Filing ───────────────────────────────────────────────────────────────────
 
-async def _destination(db, tag_id: int, name: str, group: str, lib: Path, root: str) -> str:
-    """Where a species files: the species folder already holding most of it, else a folder with
-    its Latin name, else a new one named after the tag in its group's folder."""
+async def _destination(db, tag_id: int, name: str, group: str, lib: Path, root: str, moving: list[int] = []) -> str:
+    """Where a species files: the species folder already holding most of it (not counting the photos
+    about to move), else a folder with its Latin name, else a new one named after the tag in its group's folder."""
     rows = (await db.execute(text("""
         SELECT p.album_path, count(*) AS n FROM photos p JOIN photo_tags x ON x.photo_id = p.id
         WHERE x.tag_id = :t AND x.verified_at IS NOT NULL AND p.status = 1 AND starts_with(p.album_path, :r)
-        GROUP BY 1 ORDER BY 2 DESC"""), {"t": tag_id, "r": root + "/"})).all()
+          AND p.id <> ALL(:moving)
+        GROUP BY 1 ORDER BY 2 DESC"""), {"t": tag_id, "r": root + "/", "moving": moving})).all()
     for r in rows:
         if folder := species_folder_of(r.album_path):
             return folder
@@ -265,9 +240,10 @@ async def _destination(db, tag_id: int, name: str, group: str, lib: Path, root: 
 
 
 @router.post("/file")
-async def file_to_species(db: DB, photo_ids: list[int] = Body(...), dry_run: bool = Body(True)) -> dict:
-    """Move each photo, with its other versions, into its species folder. Photos without exactly
-    one approved species tag stay put and are listed. Nothing is overwritten."""
+async def file_to_species(db: DB, photo_ids: list[int] = Body(...), dry_run: bool = Body(True), same_tree: bool = Body(False)) -> dict:
+    """Move each photo, with its other versions, into its species folder in the Portfolio, or with `same_tree` in the
+    tree it is in now (an archive with species folders of its own). Photos without exactly one approved species tag stay
+    put and are listed. Nothing is overwritten."""
     from fernkam.task_manager import task_manager
 
     s = get_settings()
@@ -282,6 +258,7 @@ async def file_to_species(db: DB, photo_ids: list[int] = Body(...), dry_run: boo
         LEFT JOIN tags t ON t.id = x.tag_id AND {_SPECIES}
         LEFT JOIN tags g ON g.path = subpath(t.path, 0, 2)
         WHERE p.id = ANY(:ids) AND p.status = 1 GROUP BY p.id"""), {"ids": photo_ids})).all()
+    kinds = (await db.execute(text("SELECT name FROM tags WHERE path ~ 'Wildlife.*{1}' AND NOT is_fact"))).scalars().all() if same_tree else []
     plan, skipped, dest_of, planned = [], [], {}, set()
     for r in rows:
         tids = [t for t in (r.tids or []) if t]
@@ -289,10 +266,12 @@ async def file_to_species(db: DB, photo_ids: list[int] = Body(...), dry_run: boo
             skipped.append({"id": r.id, "file": r.filename,
                             "why": "no species tag yet" if not tids else "more than one species"})
             continue
-        if tids[0] not in dest_of:
-            dest_of[tids[0]] = await _destination(db, tids[0], r.names[0], r.grps[0], lib, root)
-        dest = dest_of[tids[0]]
-        if species_folder_of(r.album_path) == dest:
+        own = species_folder_of(r.album_path)
+        to = (tids[0], own and tree_of(own, kinds) or root)
+        if to not in dest_of:
+            dest_of[to] = await _destination(db, tids[0], r.names[0], r.grps[0], lib, to[1], photo_ids)
+        dest = dest_of[to]
+        if own == dest:
             continue   # already filed
         found = versions(lib / r.album_path, r.filename)
         if not found:
@@ -412,10 +391,12 @@ async def destination(tag_id: int, db: DB) -> dict:
 
 
 @router.get("/shoots/guess")
-async def guess_shoot(db: DB, shoot: str = Query(...)) -> dict:
-    """A shoot's shots, each one's species guessed from approved photos (Cull's photo_info), with
-    where each guessed species would file. A shot already approved as a species keeps it (share 1).
-    One photo stands for each shot (its JPG if it has one, else the NEF); filing moves all its versions."""
+async def guess_shoot(db: DB, shoot: str = Query(...), fresh: bool = Query(False)) -> dict:
+    """A shoot's shots, each one's species guessed from approved photos (species_match), with
+    where each guessed species would file. A shot already approved as a species keeps it (sure 1).
+    One photo stands for each shot (its JPG if it has one, else the NEF); filing moves all its versions.
+    `fresh`: wait until what you just approved counts too (some seconds)."""
+    await (species_match.refresh if fresh else species_match.catch_up)(db)
     rows = (await db.execute(text(f"""
         SELECT p.id, p.filename, p.taken_at,
                (SELECT x.tag_id FROM photo_tags x JOIN tags t ON t.id = x.tag_id
@@ -433,8 +414,8 @@ async def guess_shoot(db: DB, shoot: str = Query(...)) -> dict:
     for r in shots:
         if r.tagged and r.tagged not in dests:
             dests[r.tagged] = await _dest(db, r.tagged)
-        guess = ([{"id": r.tagged, "name": dests[r.tagged]["name"], "share": 1.0}] if r.tagged else
-                 [{k: s[k] for k in ("id", "name", "share")} for s in (await photo_info(r.id, db))["suggestions"][:3]])
+        guess = ([{"id": r.tagged, "name": dests[r.tagged]["name"], "sure": 1.0}] if r.tagged else
+                 [{k: s[k] for k in ("id", "name", "sure")} for s in (await photo_info(r.id, db))["suggestions"][:3]])
         if guess and guess[0]["id"] not in dests:
             dests[guess[0]["id"]] = await _dest(db, guess[0]["id"])
         out.append({"id": r.id, "tagged": r.tagged, "guess": guess})

@@ -1,6 +1,6 @@
 <script lang="ts">
-	// Cull mode's species picker. fernKam's own guess (BioCLIP's nearest tagged photos) comes first,
-	// with one key to accept it; then the species you used lately; then a search across every
+	// Cull mode's species picker. Until a species is approved, fernKam's own guess (species_match)
+	// comes first, with one key to accept it; then the species you used lately; then a search across every
 	// species; and Wildlife's groups to browse (Birds › Herons › ...) when you need them.
 	// Picking applies the tag to the scope chosen here; the page does the applying.
 	import Latin from '$lib/components/Latin.svelte';
@@ -71,7 +71,6 @@
 
 	const guess = $derived(info?.suggestions[0] ?? null);
 	const guessName = $derived(splitLatin(guess?.name));
-	const onShot = $derived(!!guess && !!info?.species.some(s => s.id === guess.id));
 	// "Last" (key A) is the first of the recent species; don't offer the guess twice.
 	const recents = $derived(recent.filter(r => r.id !== guess?.id).slice(0, 5));
 
@@ -103,27 +102,24 @@
 		{/each}
 	</div>
 
-	<!-- fernKam's guess: the nearest tagged photos agree on this species -->
+	<!-- fernKam's guess, and how sure it is -->
 	{#if guess}
 		<div class="mx-3 my-1 rounded-lg border border-violet-500/60 bg-violet-500/10 p-3">
-			<div class="text-[11px] text-zinc-400">fernKam's guess · {Math.round(guess.share * 100)}%</div>
+			<div class="text-[11px] text-zinc-400">fernKam's guess · {Math.round(guess.sure * 100)}%</div>
 			<div class="text-[15px] font-semibold text-zinc-100 leading-snug mt-0.5">{guessName.common}</div>
 			{#if guessName.latin}<div class="text-xs text-zinc-300 italic">{guessName.latin}</div>{/if}
-			<div class="flex items-center gap-2 mt-2.5">
-				<button onclick={() => onApply(guess)} disabled={onShot}
-					class="px-3 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-medium disabled:opacity-40 flex items-center gap-1.5"
-					title="Tag {scope === 'photo' ? 'this photo' : scope === 'burst' ? 'this burst' : 'every kept photo'} as {guess.name}  (Enter)">
-					Accept <kbd class="px-1 rounded bg-black/30 text-[10px] font-mono">Enter</kbd>
-				</button>
-				{#if onShot}<span class="text-[11px] text-emerald-300">on this shot</span>{/if}
-			</div>
+			<button onclick={() => onApply(guess)}
+				class="mt-2.5 px-3 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-medium flex items-center gap-1.5"
+				title="Tag {scope === 'photo' ? 'this photo' : scope === 'burst' ? 'this burst' : 'every kept photo'} as {guess.name}  (Enter)">
+				Accept <kbd class="px-1 rounded bg-black/30 text-[10px] font-mono">Enter</kbd>
+			</button>
 		</div>
 		{#if info && info.suggestions.length > 1}
 			<div class="px-3 pt-1 text-[11px] text-zinc-400">Also looks like</div>
 			<div class="px-1.5 pb-1">
 				{#each info.suggestions.slice(1) as s (s.id)}
-					<button class={btn} onclick={() => onApply(s)} title="{s.group} · {Math.round(s.share * 100)}% of the nearest tagged photos">
-						<Latin name={s.name} /> <span class="text-zinc-400">{Math.round(s.share * 100)}%</span>
+					<button class={btn} onclick={() => onApply(s)} title={s.group}>
+						<Latin name={s.name} /> <span class="text-zinc-400">{Math.round(s.sure * 100)}%</span>
 					</button>
 				{/each}
 			</div>

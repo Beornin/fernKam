@@ -3,7 +3,6 @@
 - Enables the `vector` extension.
 - Adds `faces.embedding_v vector(512)` column.
 - Backfills `embedding_v` from the legacy `embedding` bytea column in chunks.
-- Creates an HNSW index for cosine similarity.
 
 Designed to be safe to run on every backend start: each step uses IF NOT EXISTS
 or checks current state, so it's a no-op once the schema is in place.
@@ -60,27 +59,6 @@ async def ensure_pgvector(engine: AsyncEngine) -> None:
     else:
         logger.info("[pgvector] No backfill needed")
 
-    # 4) HNSW indexes for cosine distance (safe to issue every startup).
-    async with engine.begin() as conn:
-        # Full index used for general nearest-neighbor lookups.
-        await conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_faces_embedding_v_hnsw "
-            "ON faces USING hnsw (embedding_v vector_cosine_ops) "
-            "WHERE embedding_v IS NOT NULL"
-        ))
-        # Partial index for confirmed pool — makes auto-confirm sweep ~10-100x faster
-        # by eliminating the post-filter on status = 'confirmed'.
-        await conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_faces_embedding_v_confirmed_hnsw "
-            "ON faces USING hnsw (embedding_v vector_cosine_ops) "
-            "WHERE status = 'confirmed' AND person_tag_id IS NOT NULL AND embedding_v IS NOT NULL"
-        ))
-        # Partial index for ignored pool.
-        await conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_faces_embedding_v_ignored_hnsw "
-            "ON faces USING hnsw (embedding_v vector_cosine_ops) "
-            "WHERE status = 'ignored' AND embedding_v IS NOT NULL"
-        ))
     logger.info("[pgvector] Setup complete")
 
 

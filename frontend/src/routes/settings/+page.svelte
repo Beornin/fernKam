@@ -8,7 +8,7 @@
 	let sensitivity = $state(0.85);
 	let loading = $state(true);
 	let saving = $state(false);
-	let derived = $state<{ auto_confirm_thresh: number; knn_margin: number; adaptive_floor: number } | null>(null);
+	let sureAt = $state<number | null>(null);   // how sure that makes the app before it names a face
 
 	let saveTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -17,7 +17,7 @@
 		try {
 			const s = await api.faces.getSensitivity();
 			sensitivity = s.sensitivity;
-			derived = { auto_confirm_thresh: s.auto_confirm_thresh, knn_margin: s.knn_margin, adaptive_floor: s.adaptive_floor };
+			sureAt = s.auto_confirm_thresh;
 		} catch (e) {
 			// Previously swallowed: the spinner stopped and nothing said why.
 			notify(`Could not load settings: ${e}`);
@@ -31,8 +31,7 @@
 		saveTimer = setTimeout(async () => {
 			saving = true;
 			try {
-				const s = await api.faces.setSensitivity(sensitivity);
-				derived = { auto_confirm_thresh: s.auto_confirm_thresh, knn_margin: s.knn_margin, adaptive_floor: s.adaptive_floor };
+				sureAt = (await api.faces.setSensitivity(sensitivity)).auto_confirm_thresh;
 			} catch (e) {
 				// Previously swallowed: the spinner stopped and nothing said why.
 				notify(`Could not load on slide: ${e}`);
@@ -156,10 +155,9 @@
 			<h2 class="text-lg font-semibold text-zinc-100">Face auto-confirm sensitivity</h2>
 		</div>
 		<p class="text-sm text-zinc-400 mb-5">
-			How aggressive the background auto-confirm sweep is when tagging faces. Higher means more faces get
-			auto-confirmed with less certainty — you can always review and undo a wrong match from the
-			<a href="/review" class="text-emerald-400 hover:text-emerald-300">Face Review</a> audit queue. This is the
-			same value the bulk-confirm sliders on that page start from.
+			How sure the app has to be before it names a face by itself. Cautious names fewer; the rest are suggested in
+			<a href="/review" class="text-emerald-400 hover:text-emerald-300">Face Review</a>, where "Recently
+			auto-confirmed" also lists the ones it named, to check or undo.
 		</p>
 
 		{#if loading}
@@ -187,21 +185,8 @@
 				{/if}
 			</div>
 
-			{#if derived}
-				<div class="mt-4 grid grid-cols-3 gap-3 text-xs">
-					<div class="bg-zinc-800/50 rounded-lg p-3">
-						<div class="text-zinc-500 mb-1">Confirm threshold</div>
-						<div class="font-mono text-zinc-200">{derived.auto_confirm_thresh.toFixed(2)}</div>
-					</div>
-					<div class="bg-zinc-800/50 rounded-lg p-3">
-						<div class="text-zinc-500 mb-1">k-NN margin</div>
-						<div class="font-mono text-zinc-200">{derived.knn_margin.toFixed(2)}</div>
-					</div>
-					<div class="bg-zinc-800/50 rounded-lg p-3">
-						<div class="text-zinc-500 mb-1">Adaptive floor</div>
-						<div class="font-mono text-zinc-200">{derived.adaptive_floor.toFixed(2)}</div>
-					</div>
-				</div>
+			{#if sureAt !== null}
+				<p class="mt-4 text-sm text-zinc-300">Names a face by itself when it is at least <span class="font-mono">{(sureAt * 100).toFixed(1)}%</span> sure.</p>
 			{/if}
 		{/if}
 	</div>

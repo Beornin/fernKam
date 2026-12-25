@@ -8,12 +8,13 @@ Run directly: python backend/tests/test_face_regions.py
 import sys
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from PIL import Image, ImageDraw, ImageOps
 
-from fernkam.metadata_sync import box_to_region, region_to_box
+from fernkam.metadata_sync import box_to_region, face_name, region_to_box
 
 W, H = 60, 40                    # stored size
 BOX = (10, 5, 22, 13)            # stored pixels, x0 y0 x1 y1 (exclusive)
@@ -45,7 +46,15 @@ def test_region_written_on_the_shown_picture_is_kept() -> None:
     assert region_to_box(0.5, 0.25, 0.1, 0.1, 6, 4000, 3000, applied=(3000, 4000)) == (1350, 800, 300, 400)
 
 
+def test_only_confirmed_names_go_into_the_file() -> None:
+    face = lambda status, person, region=None: SimpleNamespace(status=status, person_tag=person and SimpleNamespace(name=person), region_name=region)
+    assert face_name(face("confirmed", "Alice")) == "Alice"
+    assert face_name(face("suggested", "Alice")) == face_name(face("unconfirmed", None)) == "", "a guess is not a name"
+    assert face_name(face("unknown", None, " Bob ")) == "Bob", "named by the program that wrote the region"
+
+
 if __name__ == "__main__":
     test_regions_follow_orientation()
     test_region_written_on_the_shown_picture_is_kept()
+    test_only_confirmed_names_go_into_the_file()
     print("ok")

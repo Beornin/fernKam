@@ -25,7 +25,7 @@ export interface CullPhoto {
   todo_tag_id: number;
   todo: boolean;
   species: { id: number; name: string; approved: boolean }[];
-  suggestions: { id: number; name: string; group: string; share: number }[];
+  suggestions: { id: number; name: string; group: string; sure: number }[];
 }
 export interface CullFileResult {
   to_file: number;
@@ -39,7 +39,7 @@ export interface CullFileResult {
 /** File shoots: an intake (AA_RAW) shoot, a species' destination, and a shoot's shots, each guessed. */
 export interface CullShoot { shoot: string; shots: number; date: string | null }
 export interface CullDest { id: number; name: string; group: string; dest: string; exists: boolean }
-export interface CullShot { id: number; tagged: number | null; guess: { id: number; name: string; share: number }[] }
+export interface CullShot { id: number; tagged: number | null; guess: { id: number; name: string; sure: number }[] }
 export interface CullGuess { shoot: string; shots: CullShot[]; species: Record<number, CullDest> }
 export interface CullExportResult { folder: string; saved: string[]; skipped: string[]; on_flickr: string[]; tags: string[] }
 
@@ -119,9 +119,21 @@ export interface ClusterFace {
 export interface FaceCluster {
   cluster_id: number;
   size: number;
+  days: number;   // photographed on this many days
   faces: ClusterFace[];
   suggested_person: { person_id: number; person_name: string | null; score: number } | null;
 }
+
+/** A tile of Face Review or Wildlife Review: the heading it is under, the person or species a yes there makes it
+ * (0: Ignored, null: no one yet), and how sure that is. */
+export interface ReviewTile { id: string; photo_id: number; who: number | null; block: string; score: number | null }
+/** `totals`: how many are under each heading, shown or not; `behind`: a better answer is being made. */
+export interface ReviewAnswer<T extends ReviewTile> { tiles: T[]; totals: Record<string, number>; behind?: boolean }
+
+/** `was`: the species it is approved as, `also`: the others it could be, `file`: its folder and name. */
+export interface SpeciesTile extends ReviewTile { who: number; was: number | null; file: string; also: { id: number; name: string; sure: number }[] }
+/** A shot is this species, in place of `was`; none: any wildlife at all. */
+export interface SpeciesPick { photo_id: number; who?: number | null; was?: number | null }
 
 export interface ClusterPage {
   clusters: FaceCluster[];
@@ -349,6 +361,8 @@ export interface TagReviewDetail {
   name_models: string[];
   vision: VisionAgreement;
   species: TagSpecies | null;
+  /** A species: learned with all the others (Wildlife Review), not by a model of its own. */
+  together: boolean;
 }
 
 export interface TagSpecies {
@@ -448,7 +462,7 @@ export interface BackgroundTask {
 
 /** What is waiting for you (GET /api/summary): the counts behind the rail's badges and Home's queues. */
 export interface Waiting {
-  photos: number; todo: number; todo_tag_id: number | null; unverified: number; suggestions: number; faces: number; outside: number;
+  photos: number; todo: number; todo_tag_id: number | null; unverified: number; suggestions: number; wildlife: number; faces: number; outside: number;
   shoots: number; shots: number;
   latest_shoots: (CullShoot & { cover: number | null })[];
   last_backup: { date: string; time: string } | null;
@@ -578,11 +592,12 @@ export const api = {
     tag: (body: { photo_ids: number[]; tag_id?: number; on: boolean }) =>
       fetch('/api/cull/tag', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
         .then(r => okJson<{ photos: number[] }>(r)),
-    file: (photo_ids: number[], dry_run: boolean) =>
-      fetch('/api/cull/file', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ photo_ids, dry_run }) })
+    /** same_tree: into the species' folder of the tree each photo is in, not the Portfolio's. */
+    file: (photo_ids: number[], dry_run: boolean, same_tree = false) =>
+      fetch('/api/cull/file', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ photo_ids, dry_run, same_tree }) })
         .then(r => okJson<CullFileResult>(r)),
     shoots: () => get<CullShoot[]>('/api/cull/shoots'),
-    guess: (shoot: string) => get<CullGuess>('/api/cull/shoots/guess', { shoot }),
+    guess: (shoot: string, fresh = false) => get<CullGuess>('/api/cull/shoots/guess', { shoot, fresh }),
     destination: (tag_id: number) => get<CullDest>(`/api/cull/destination/${tag_id}`),
     edit: (id: number) =>
       fetch(`/api/cull/edit/${id}`, { method: 'POST' }).then(r => okJson<{ opened: string }>(r)),
@@ -599,6 +614,24 @@ export const api = {
       fetch('/api/cull/share', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ photo_ids }) })
         .then(r => okJson<{ folder: string; saved: string[]; skipped: string[]; before: number; after: number }>(r)),
   },
+  wildlife: {
+    /** Every species: `count` photos without one that could be it, `suggested` of them likely. */
+    species: () => get<{
+      species: { id: number; name: string; group: string; approved: number; count: number; suggested: number }[];
+      likely: number; doubts: number; moves: number;
+    }>('/api/wildlife/species'),
+    folders: () => get<{ album: string; count: number; suggested: number }[]>('/api/wildlife/folders'),
+    /** One species' possible photos, a folder's, or approved ones that look like another; none of these: every likely one. */
+    review: (params: { tag_id?: number | null; album?: string | null; doubts?: boolean; limit?: number }) =>
+      get<ReviewAnswer<SpeciesTile> & { examples: Record<number, number[]> }>('/api/wildlife/review', params),
+    approve: (picks: SpeciesPick[], undo = false) =>
+      fetch('/api/wildlife/approve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ picks, undo }) }).then(okVoid),
+    /** Never offered as this species again. */
+    not: (picks: SpeciesPick[], undo = false) =>
+      fetch('/api/wildlife/not', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ picks, undo }) }).then(okVoid),
+    /** Photos you said are another species than their folder's, and where they would go. */
+    moves: () => get<CullFileResult & { photo_ids: number[] }>('/api/wildlife/moves'),
+  },
   photoTags: {
     add: (photoId: number, tagId: number) =>
       fetch(`/api/photos/${photoId}/tags/${tagId}`, { method: 'POST' }),
@@ -612,52 +645,31 @@ export const api = {
     ignoredCount: () => get<{ count: number }>('/api/faces/ignored/count'),
     suggestionsPeople: () =>
       get<Array<{ person_id: number; person_name: string; count: number; suggested: number }>>('/api/faces/suggestions/people'),
-    candidates: (params: { person_tag_id: number; limit?: number; min_score?: number }) =>
-      get<Array<{ face_id: string; photo_id: number; status: string; score: number }>>('/api/faces/candidates', params),
-    recentAuto: (params?: { limit?: number; offset?: number }) =>
-      get<FaceOut[]>('/api/faces/recent-auto', params),
+    folders: () => get<Array<{ album: string; count: number; suggested: number }>>('/api/faces/folders'),
+    /** One person's possible faces (0: Ignored), a folder's, or those the app named; none of these: every likely face. */
+    review: (params: { person_tag_id?: number | null; album?: string | null; auto?: boolean; limit?: number }) =>
+      get<ReviewAnswer<ReviewTile>>('/api/faces/review', params),
+    /** These faces are not this person: never offered as them again. */
+    notThem: (face_ids: string[], person_tag_id: number, undo = false) =>
+      fetch('/api/faces/not-them', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ face_ids, person_tag_id, undo }) }).then(okVoid),
     recentAutoCount: () => get<{ count: number }>('/api/faces/recent-auto/count'),
     getSensitivity: () =>
-      get<{ sensitivity: number; auto_confirm_thresh: number; knn_margin: number; adaptive_floor: number }>('/api/faces/sensitivity'),
+      get<{ sensitivity: number; auto_confirm_thresh: number }>('/api/faces/sensitivity'),
     setSensitivity: (sensitivity: number) =>
       fetch('/api/faces/sensitivity', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sensitivity }) })
-        .then(r => r.json() as Promise<{ sensitivity: number; auto_confirm_thresh: number; knn_margin: number; adaptive_floor: number }>),
+        .then(r => okJson<{ sensitivity: number; auto_confirm_thresh: number }>(r)),
     update: (faceId: string, body: { person_tag_id?: number | null; status?: string; region_name?: string }) =>
       fetch(`/api/faces/${faceId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(r => r.json() as Promise<FaceOut>),
-    batchAssign: (body: { face_ids: string[]; person_tag_id: number | null; status?: string }) =>
-      fetch('/api/faces/batch-assign', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+    batchAssign: (body: { face_ids: string[]; person_tag_id: number | null; status?: string; by_app?: boolean }) =>
+      fetch('/api/faces/batch-assign', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(okVoid),
     autoConfirmAll: () =>
       fetch('/api/faces/auto-confirm-all', { method: 'POST' }).then(r => r.json() as Promise<{ task_id: string; status: string }>),
-    autoConfirmIncremental: () =>
-      fetch('/api/faces/auto-confirm-incremental', { method: 'POST' }).then(r => r.json() as Promise<{ task_id: string; status: string; since: string | null }>),
-    dropPreBirthSuggestions: () =>
-      fetch('/api/faces/drop-pre-birth-suggestions', { method: 'POST' }).then(r => r.json() as Promise<{ cleared: number; reason?: string }>),
     archiveLowQuality: () =>
       fetch('/api/faces/archive-low-quality', { method: 'POST' }).then(r => r.json() as Promise<{ archived: number; min_det_score: number; min_face_px: number }>),
-    buildCentroids: () =>
-      fetch('/api/faces/build-centroids', { method: 'POST' }).then(r => r.json() as Promise<{ updated: number }>),
     delete: (faceId: string) => fetch(`/api/faces/${faceId}`, { method: 'DELETE' }).then(okVoid),
-    clustersRebuild: (params?: { min_size?: number; cluster_thresh?: number; k?: number }) => {
-      const qs = new URLSearchParams();
-      if (params?.min_size != null) qs.set('min_size', String(params.min_size));
-      if (params?.cluster_thresh != null) qs.set('cluster_thresh', String(params.cluster_thresh));
-      if (params?.k != null) qs.set('k', String(params.k));
-      const q = qs.toString();
-      return fetch(`/api/faces/clusters/rebuild${q ? `?${q}` : ''}`, { method: 'POST' })
-        .then(r => r.json() as Promise<{ task_id: string; status: string; threshold: number }>);
-    },
+    clustersRebuild: () => fetch('/api/faces/clusters/rebuild', { method: 'POST' }).then(r => okJson<{ clusters: number }>(r)),
     clusters: (params?: { offset?: number; limit?: number }) =>
       get<ClusterPage>('/api/faces/clusters', params),
-    clustersAutoAssign: (params?: { min_score?: number; min_agreement?: number; sample_k?: number; dry_run?: boolean }) => {
-      const qs = new URLSearchParams();
-      if (params?.min_score != null) qs.set('min_score', String(params.min_score));
-      if (params?.min_agreement != null) qs.set('min_agreement', String(params.min_agreement));
-      if (params?.sample_k != null) qs.set('sample_k', String(params.sample_k));
-      if (params?.dry_run != null) qs.set('dry_run', String(params.dry_run));
-      const q = qs.toString();
-      return fetch(`/api/faces/clusters/auto-assign${q ? `?${q}` : ''}`, { method: 'POST' })
-        .then(r => r.json() as Promise<{ task_id: string; status: string; threshold: number; dry_run: boolean }>);
-    },
     batchDelete: (face_ids: string[]) =>
       fetch('/api/faces/batch-delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(face_ids) }).then(okVoid),
     ignoreTiny: (max_size = 50) =>

@@ -126,7 +126,7 @@ async def merge_person(
     """Merge person_id into into_id.
 
     All confirmed/suggested faces from person_id are re-assigned to into_id.
-    Person centroids for into_id are rebuilt. person_id tag is deleted.
+    person_id tag is deleted.
     """
     if person_id == into_id:
         raise HTTPException(400, "Cannot merge a person into themselves")
@@ -147,10 +147,9 @@ async def merge_person(
     rows = result.fetchall()
     moved, face_photos = len(rows), {r[0] for r in rows}
 
-    await db.execute(
-        text("DELETE FROM person_centroids WHERE person_tag_id = :pid"),
-        {"pid": person_id},
-    )
+    # "Not them" said of one is said of both
+    await db.execute(text("UPDATE faces SET not_person_ids = array_replace(not_person_ids, :a, :b) WHERE :a = ANY(not_person_ids)"),
+                     {"a": person_id, "b": into_id})
     # Photos tagged with person_id keep the person (it used to be deleted with the tag, so a
     # duplicate's photos lost their person); _merge moves tags and rejections, then deletes src.
     from fernkam.api.routers.tags import _mark_tagged_photos_dirty, _merge
@@ -160,12 +159,6 @@ async def merge_person(
     await _merge(db, person_id, into_id)
     await db.commit()
     await ensure_unique_person_names(db)
-
-    # The docstring above has always promised this; it was never actually
-    # wired up — into_id kept its pre-merge centroids, so k-NN matching
-    # against the merged-in faces silently went stale until the next full sweep.
-    from fernkam.api.routers.faces._helpers import _rebuild_person_centroids
-    await _rebuild_person_centroids(db, person_ids={into_id})
 
     new_count = (await db.execute(
         select(func.count()).where(Face.person_tag_id == into_id)

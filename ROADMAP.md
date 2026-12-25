@@ -30,7 +30,7 @@ Measured against the live catalogue, not estimated.
 | photos rated > 0 | **73 (0.06%)** | the cull loop effectively does not exist |
 | folders hand-maintained | 3,870 | |
 | faces detected | 79,263 across 42,576 photos | |
-| face embeddings + HNSW | 79,261 | built |
+| face embeddings | 79,261 | matched in memory since 2026-12-25, no index needed |
 | people known | 78 | |
 | faces **awaiting review** | **23,628** | 52% have a same-person peer — untagged people, see Phase 1 |
 | photos with a face but nobody named | **5,883** | browsable via the `unnamed_faces` filter (Phase 1) |
@@ -1768,6 +1768,63 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
   faces match one of them and nothing else. A confirm, one or many, now suggests its look-alikes
   at once instead of at the next sweep; only one-by-one confirms may confirm others.
   `test_face_sweep.py`, `test_face_clash.py`.
+- **Who is it: faces are matched by everything known about them** (2026-12-25, migration 0042,
+  `face_match.py`). A name used to depend on the few nearest faces and the person's average. Now each
+  face is weighed against each person by likeness (their other days, and the same day apart: same light
+  and clothes flatter), how near in time and how often in that folder they were photographed, how big,
+  sharp and clear the face is, and how like an ignored face it is. What each is worth is learned from
+  the 55,136 confirmed and the ignored faces, a second time with the face's own person hidden, so the
+  answer can be "no one you know".
+  - *Measured* on 16,000 named faces from days it had not seen: at 95% sure it names 98.6% of them, 3
+    wrongly (the old rule named 69%), and gives 1 stranger in 2,000 a name. Dry run on the 19,108
+    waiting faces: 2,425 named by itself, 5,468 suggested. Only 5 confirmed faces look like someone else.
+  - *Every answer teaches.* A confirm counts within seconds. "Not them" is new: never offered again, and
+    the faces like it count as someone else's too: with 20 people hidden, 16 such clicks took
+    the strangers' other suggestions from 169 to 80, and 2 of 3,956 right ones.
+  - *The sensitivity slider* is now how sure the app must be to name a face by itself: 99.9% to 95%. It
+    also has to be like a face *you* named, so its own guesses never carry a name further.
+  - *Unknown people* come in groups, whoever was photographed on the most days first: 71% of one
+    person's faces come together (6% before), 1 group in 142 holds two people. 633 groups wait.
+  - *Never ignored without asking*: faces like ignored ones (4,333) are only suggested as Ignored.
+  - *In memory* (250 MB), not in SQL: 17 s for the first answer after a start, then 2-3 s in the
+    background after a confirm (all 19,108 faces again), 0.4 s if nothing changed. The three HNSW
+    indexes on faces and `person_centroids` are gone (377 MB, and every confirm had to update them).
+  - *A bug found on the way*: names that were only suggested were written into files with the next
+    tag edit, as if confirmed. Fixed (`face_name`). 466 photos still carry such a name in the file.
+  - *Tried, not worth it*: a larger detector setting found 16 more faces on 170 family photos, none
+    of anyone named.
+- **Face Review and Wildlife Review are one tool** (2026-12-25, `ReviewTool.svelte`,
+  `review.svelte.ts`). On the left what to go through: Everyone, Unknown faces, Recently
+  auto-confirmed, each person, or each *folder*. On the right one grid under headings: click, Shift or
+  drag to select, confirm the selection, a heading, or all above the *Sure ≥* slider. Every action
+  can be undone (Ctrl+Z), tiles leave at once, and the matching runs behind.
+- **Wildlife Review** (2026-12-25, `species_match.py`, `wildlife.py`). Photos without a species, under
+  the one they look like, beside approved examples; and approved ones that look like another.
+  - *How*: all species at once, by linear discriminant analysis on the BioCLIP 2 vectors, then the
+    likeliest eight weighed by the closest approved photo, the closest one that is *not* it, how many
+    there are, and what the rest of the shoot looks like. Each clue's worth is learned from shoots left
+    out, photos of no species, and one shoot in nine as if its species had no tag yet.
+  - *Measured* on 39,473 photos of shoots it had not seen: 89% right, against 64% for the 40 nearest
+    photos Cull went by; 99% right for the 53% it is at least 95% sure of. Of 3,190 photos of no
+    species, 13 got one at 90%. Of 15,322 photos of species without a tag, 18% got a wrong one at 80%
+    or more (27% before that last kind of learning).
+  - *What it changes*: 40,125 suggestions, most of them noise, became 3,984 shots with a likely
+    species, and 61 approved photos to look at again. Of slips planted on purpose it finds about
+    three in ten, and then names the right species nine times in ten or better.
+  - *Corrections move files only when asked*: "Move … to their species' folder" lists them first and
+    stays in the same tree. *Portfolio Keywords* no longer puts the folder's old species back.
+  - *Fast*: 25 s to learn and guess everything, about 8 s after an approval. **Learn all tags** went
+    from 25 minutes to a few, since the species are no longer learned one by one.
+  - Cull's Species panel and File shoots show the same guesses. *Tried, no gain*: place, season, GBIF's
+    records, how well a species' name fits the picture, distance to every photo.
+- **Numbered scans are not versions of one shot** (2026-12-25). "June 1995 (1).tif" and "(2).tif"
+  counted as copies of one picture, so 742 "shots" were really several (one of them 154): a species
+  given to one would have gone to all, and filing one would have moved them. A number in brackets is
+  now a different picture, unless it follows "copy" or "edit". No harm had been done: every tag
+  given that way agrees with its folder. 125,371 files are 120,641 shots; 4,714 have two or three versions.
+- **Tag Review counts the same everywhere** (2026-12-25): its header, its list and Home each counted
+  suggestions their own way (19,248 and 5,300). One definition now, without the species, which
+  Wildlife Review counts.
 - **Ready to share** (2026-12-09). Every version of every file and every commit message was
   scanned for personal details and secrets: a personal test video and old local database
   passwords were found in early commits and removed from the whole history, along with paths

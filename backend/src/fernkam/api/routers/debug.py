@@ -76,34 +76,6 @@ async def explain_photos(
     }
 
 
-@router.get("/explain/face-sweep")
-async def explain_face_sweep(
-    db: DB,
-    analyze: bool = Query(False),
-) -> dict:
-    """EXPLAIN the HNSW kNN LATERAL query used in the auto-confirm sweep."""
-    _require_debug()
-    from fernkam.config import get_settings as _gs
-    s = _gs()
-    sql = text(f"""
-        EXPLAIN {'ANALYZE, BUFFERS,' if analyze else ''} FORMAT TEXT
-        SELECT u.id, 1 - (u.embedding_v <=> c.embedding_v) AS score
-        FROM (
-            SELECT id, embedding_v FROM faces
-            WHERE status IN ('unconfirmed','suggested') AND embedding_v IS NOT NULL
-            LIMIT 100
-        ) u
-        CROSS JOIN LATERAL (
-            SELECT embedding_v FROM faces
-            WHERE status = 'confirmed' AND embedding_v IS NOT NULL
-            ORDER BY embedding_v <=> u.embedding_v
-            LIMIT {s.knn_k}
-        ) c
-    """)
-    rows = (await db.execute(sql)).fetchall()
-    return {"plan": [r[0] for r in rows], "knn_k": s.knn_k}
-
-
 @router.get("/cache/counts")
 async def cache_status() -> dict:
     """Show current state of the photo count TTL cache."""

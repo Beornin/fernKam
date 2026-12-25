@@ -5,6 +5,7 @@ import re
 import time as _time
 from datetime import date, datetime, timezone
 from typing import Optional
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
@@ -490,47 +491,43 @@ def _encode_face_crop(region) -> bytes | None:
     return bytes(buf) if ok else None
 
 
-async def _detect_and_suggest(photo_id: int, db: DB) -> tuple[list[FaceOut], int]:
-    """Core detect + similarity-suggest logic. Returns (face_outs, suggested_count).
+async def detect_new_faces(photo_id: int, db: DB) -> list[UUID]:
+    """Find the faces in a photo and save the ones not known yet, unreviewed; returns their ids. Who they are is up
+    to the matcher (faces/_helpers.py): run _auto_confirm_sweep once all the photos are done.
 
     Pipeline:
       1. Decode image in default thread pool (parallelisable across scan slots).
       2. Run GPU inference in single-worker FACE_EXECUTOR (serialised).
       3. Update embeddings for overlapping existing faces (e.g. XMP-restored).
-      4. Batch ignored + confirmed similarity queries for all new detections.
-      5. Persist Face records with crop thumbnails.
+      4. Persist Face records with crop thumbnails.
     """
     from fernkam.face_processor import (
         FACE_EXECUTOR, decode_image, run_face_inference,
         embedding_to_bytes, embedding_to_pgvector,
-        find_similar_pg, find_similar_pg_batch,
     )
     from fernkam.thumbnails import photo_disk_path, RAW_EXTENSIONS
     from fernkam.config import get_settings
     from datetime import datetime, timezone
 
     settings = get_settings()
-    from fernkam.api.routers.faces._helpers import _resolve_sensitivity, _sensitivity_to_thresholds
-    AUTO_CONFIRM_THRESH, _margin, _floor = _sensitivity_to_thresholds(await _resolve_sensitivity(db))
-    SUGGEST_THRESH = settings.suggest_thresh
 
     photo = (await db.execute(select(Photo).where(Photo.id == photo_id))).scalar_one_or_none()
     if not photo:
         raise HTTPException(404, "Photo not found")
 
     if photo.media_type != "image":
-        return [], 0
+        return []
 
     src = photo_disk_path(photo.album_path, photo.filename)
     if not src.exists():
         await db.execute(update(Photo).where(Photo.id == photo_id).values(faces_scanned_at=datetime.now(timezone.utc)))
         await db.commit()
-        return [], 0
+        return []
 
     if src.suffix.lower() in RAW_EXTENSIONS:
         await db.execute(update(Photo).where(Photo.id == photo_id).values(faces_scanned_at=datetime.now(timezone.utc)))
         await db.commit()
-        return [], 0
+        return []
 
     loop = asyncio.get_event_loop()
 
@@ -548,14 +545,14 @@ async def _detect_and_suggest(photo_id: int, db: DB) -> tuple[list[FaceOut], int
     if img_bgr is None:
         await db.execute(update(Photo).where(Photo.id == photo_id).values(faces_scanned_at=datetime.now(timezone.utc)))
         await db.commit()
-        return [], 0
+        return []
 
     # ── Step 2: GPU inference (single-worker FACE_EXECUTOR — keeps VRAM predictable) ──
     detections = await loop.run_in_executor(FACE_EXECUTOR, run_face_inference, img_bgr)
     if not detections:
         await db.execute(update(Photo).where(Photo.id == photo_id).values(faces_scanned_at=datetime.now(timezone.utc)))
         await db.commit()
-        return [], 0
+        return []
 
     # Load existing faces on this photo so we can update embeddings on XMP-restored records.
     existing_faces = (await db.execute(
@@ -587,15 +584,8 @@ async def _detect_and_suggest(photo_id: int, db: DB) -> tuple[list[FaceOut], int
             if matched.embedding is None:
                 matched.embedding = embedding_to_bytes(det["embedding"])
                 matched.embedding_v = embedding_to_pgvector(det["embedding"])
-                if matched.person_tag_id is None:
-                    m = await find_similar_pg(
-                        db, det["embedding"], confirmed_only=True,
-                        k=1, min_score=SUGGEST_THRESH,
-                    )
-                    if m:
-                        matched.person_tag_id = m[0]["person_tag_id"]
-                        matched.status = "confirmed" if m[0]["score"] >= AUTO_CONFIRM_THRESH else "suggested"
-                        matched.confirmed_by = "auto" if matched.status == "confirmed" else None
+                if matched.status == "unknown":   # a face without a name in the file: one to match now
+                    matched.status = "unconfirmed"
             await db.flush()
         else:
             new_dets.append(det)
@@ -605,40 +595,12 @@ async def _detect_and_suggest(photo_id: int, db: DB) -> tuple[list[FaceOut], int
         # above — one commit here covers those plus this update.
         await db.execute(update(Photo).where(Photo.id == photo_id).values(faces_scanned_at=datetime.now(timezone.utc)))
         await db.commit()
-        return [], 0
+        return []
 
-    # ── Step 4: Batch similarity lookups — 2 queries total, not 2N ──
-    new_embs = [d["embedding"] for d in new_dets]
+    # ── Step 4: Create Face records ──
+    new_faces: list[Face] = []
 
-    ign_batch = await find_similar_pg_batch(
-        db, new_embs, ignored_only=True, k=1, min_score=AUTO_CONFIRM_THRESH,
-    )
-    conf_batch = await find_similar_pg_batch(
-        db, new_embs, confirmed_only=True, k=1, min_score=SUGGEST_THRESH,
-    )
-
-    # ── Step 5: Create Face records ──
-    new_faces: list[tuple[Face, float | None]] = []
-    suggested = 0
-
-    for i, det in enumerate(new_dets):
-        # Ignored without asking only when it looks like no one you've named
-        if ign_batch[i] and not conf_batch[i]:
-            status = "ignored"
-            person_tag_id = None
-            score: float | None = round(float(det["score"]), 2)
-        elif conf_batch[i]:
-            best = conf_batch[i][0]
-            person_tag_id = best["person_tag_id"]
-            match_score = best["score"]
-            status = "confirmed" if match_score >= AUTO_CONFIRM_THRESH else "suggested"
-            score = round(match_score, 2)
-            suggested += 1
-        else:
-            status = "unconfirmed"
-            person_tag_id = None
-            score = round(float(det["score"]), 2)
-
+    for det in new_dets:
         h_img, w_img = img_bgr.shape[:2]
         pad = int(max(det["w"], det["h"]) * 0.2)
         x1 = max(0, det["x"] - pad)
@@ -658,82 +620,55 @@ async def _detect_and_suggest(photo_id: int, db: DB) -> tuple[list[FaceOut], int
             x=det["x"], y=det["y"], w=det["w"], h=det["h"],
             embedding=embedding_to_bytes(det["embedding"]),
             embedding_v=embedding_to_pgvector(det["embedding"]),
-            status=status,
-            person_tag_id=person_tag_id,
+            status="unconfirmed",
             crop_data=crop_bytes,
             det_score=round(float(det["score"]), 4),
             blur_score=round(float(det.get("blur_score", 0.0)), 2),
-            best_match_score=round(float(score), 4) if score is not None and status in ("suggested", "confirmed") else None,
-            confirmed_by="auto" if status == "confirmed" else None,
         )
         db.add(face)
-        new_faces.append((face, score))
+        new_faces.append(face)
 
-    # flush (not commit) — makes the new rows visible to this session's own
-    # queries below without ending the transaction, so the faces_scanned_at
-    # update can land in the same commit instead of a second round-trip.
     await db.flush()
-
-    # Single batched reload (with person_tag eager-loaded) instead of two
-    # queries per face — flush() above already populated ids/columns on the
-    # `new_faces` objects, so db.refresh() per-face was redundant too.
-    face_ids = [face.id for face, _ in new_faces]
-    reloaded_by_id = {
-        f.id: f for f in (await db.execute(
-            select(Face).options(selectinload(Face.person_tag)).where(Face.id.in_(face_ids))
-        )).scalars().all()
-    }
-
-    results: list[FaceOut] = []
-    for face, score in new_faces:
-        reloaded = reloaded_by_id[face.id]
-        person_name = reloaded.person_tag.name if reloaded.person_tag else None
-        results.append(FaceOut(
-            id=reloaded.id,
-            photo_id=reloaded.photo_id,
-            person_tag_id=reloaded.person_tag_id,
-            person_name=person_name,
-            x=reloaded.x, y=reloaded.y, w=reloaded.w, h=reloaded.h,
-            status=reloaded.status,
-            region_name=reloaded.region_name,
-            score=score,
-        ))
-
     await db.execute(update(Photo).where(Photo.id == photo_id).values(faces_scanned_at=datetime.now(timezone.utc)))
     await db.commit()
-    return results, suggested
+    return [f.id for f in new_faces]
 
 
 @router.post("/{photo_id}/detect-faces", response_model=list[FaceOut])
 async def detect_faces(photo_id: int, db: DB) -> list[FaceOut]:
-    """Run InsightFace detection + similarity suggestion on a single photo."""
-    faces, _ = await _detect_and_suggest(photo_id, db)
-    return faces
+    """Find the faces in one photo and match them. Returns the new ones."""
+    from fernkam.api.routers.faces._helpers import _auto_confirm_sweep, _make_face_out
+    new = await detect_new_faces(photo_id, db)
+    if new:
+        await _auto_confirm_sweep(db)
+    found = (await db.execute(select(Face).options(selectinload(Face.person_tag)).where(Face.id.in_(new))
+                              .execution_options(populate_existing=True))).scalars()
+    return [_make_face_out(f) for f in found]
 
 
 @router.post("/batch-detect", response_model=BatchDetectResult)
 async def batch_detect_faces(photo_ids: list[int], db: DB) -> BatchDetectResult:
     """Run detect + identify on multiple photos. Pass photo IDs as a JSON array body."""
-    processed = 0
-    faces_found = 0
-    suggested = 0
-    errors = 0
+    from fernkam.api.routers.faces._helpers import _auto_confirm_sweep
+    new: list[UUID] = []
     details: list[dict] = []
 
     for photo_id in photo_ids:
         try:
-            faces, sug = await _detect_and_suggest(photo_id, db)
-            processed += 1
-            faces_found += len(faces)
-            suggested += sug
-            details.append({"photo_id": photo_id, "faces": len(faces), "suggested": sug})
+            faces = await detect_new_faces(photo_id, db)
+            new += faces
+            details.append({"photo_id": photo_id, "faces": len(faces)})
         except Exception as exc:
-            errors += 1
             details.append({"photo_id": photo_id, "error": str(exc)})
+    if new:
+        await _auto_confirm_sweep(db)
+    named = (await db.execute(select(func.count()).select_from(Face).where(
+        in_ids(Face.id, new), Face.person_tag_id.is_not(None)))).scalar_one()
 
+    errors = sum("error" in d for d in details)
     return BatchDetectResult(
-        processed=processed, faces_found=faces_found,
-        suggested=suggested, errors=errors, details=details,
+        processed=len(details) - errors, faces_found=len(new),
+        suggested=named, errors=errors, details=details,
     )
 
 
@@ -951,9 +886,11 @@ async def _redo_after_turn(ids: list[int]) -> None:
             if clip_embed.models_downloaded():
                 await embed_rows(bdb, [(r.id, r.album_path, r.filename) for r in rows])
             await embed_index.refresh_photos(bdb, ids)
-            for r in rows:
-                if r.media_type == "image" and not get_settings().is_prep(r.album_path):
-                    await _detect_and_suggest(r.id, bdb)
+            new = [f for r in rows if r.media_type == "image" and not get_settings().is_prep(r.album_path)
+                   for f in await detect_new_faces(r.id, bdb)]
+            if new:
+                from fernkam.api.routers.faces._helpers import _auto_confirm_sweep
+                await _auto_confirm_sweep(bdb)
     except Exception:  # noqa: BLE001 — the scan and Discover indexer catch up later
         logging.getLogger(__name__).warning("redoing turned photos failed", exc_info=True)
 

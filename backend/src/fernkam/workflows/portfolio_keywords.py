@@ -15,7 +15,8 @@ For the folders picked (each with everything under it):
    (reference_tags: REF-<n>, shared by a stack), marked for write-back like the research words.
 A picture moved by hand (the scan saw it) out of one species folder into another loses the old folder's species tag;
 steps 2-3 then drop its Status tags and research words. Listed, not changed: Latin names GBIF spells differently or
-doesn't know (a typo?), folders with pictures but no Latin name, and pictures in a species folder approved as another
+doesn't know (a typo?), folders with pictures but no Latin name, pictures you said are another species than their
+folder's (Wildlife Review moves them), and pictures in a species folder approved as another
 species they weren't moved out of (two in frame, or a slip worth a look). Preview changes nothing.
 """
 from __future__ import annotations
@@ -134,7 +135,9 @@ async def _folder_tags(db, roots: list[str], taxa: dict, dry_run: bool) -> None:
             WHERE kind = 'moved' AND photo_id = ANY(:p)"""), {"p": [p for p, _ in photos]})).all():
         if src and "/" in src and (f := species_folder(src.rsplit("/", 1)[0], "")):
             moved_from[pid].add(latin_of(f.rsplit("/", 1)[-1]))
-    unknown, respelt, conflicts, made, fixed = [], [], Counter(), [], 0
+    rejected = {tuple(r) for r in (await db.execute(text("SELECT photo_id, tag_id FROM tag_rejections WHERE photo_id = ANY(:p)"),
+                                                    {"p": [p for p, _ in photos]})).all()}
+    unknown, respelt, conflicts, waiting, made, fixed = [], [], Counter(), Counter(), [], 0
     for folder, pids in sorted(by_folder.items()):
         fs = folder_species(folder.rsplit("/", 1)[-1])
         cands = by_latin.get(fs["latin"].lower(), [])
@@ -178,6 +181,10 @@ async def _folder_tags(db, roots: list[str], taxa: dict, dry_run: bool) -> None:
                 continue
             tag = await create_tag(db, name=name, parent_id=parent_id, is_person=False)
             by_latin[fs["latin"].lower()].append(tag)
+        # "Not this species, that one", in Wildlife Review: waiting to be moved to that one's folder
+        wait = {p for p in pids if (p, tag.id) in rejected and approved[p] & species_ids - {tag.id}}
+        waiting[folder] = len(wait)
+        pids = [p for p in pids if p not in wait]
         todo = [p for p in pids if tag.id not in approved[p]]
         # Another species on a picture here: dropped if it was moved here by hand out of that species'
         # folder (it was misfiled), else listed. A rank above or below (species / subspecies) is left.
@@ -213,6 +220,9 @@ async def _folder_tags(db, roots: list[str], taxa: dict, dry_run: bool) -> None:
         print(f"   GBIF spells it differently (both names become keywords): {u}")
     for u in unknown:
         print(f"   GBIF has no single match for this Latin name (a typo, or a name it lacks): {u}")
+    for f, n in waiting.items():
+        if n:
+            print(f"   {n} pictures in {f} are another species, you said: Wildlife Review (Might be wrong) moves them")
     for f, n in conflicts.items():
         if n:
             print(f"   {n} pictures in {f} are approved as another species too (not moved here out of its folder): worth a look")

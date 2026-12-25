@@ -568,6 +568,11 @@ async def tag_names_for(db, tags: list) -> dict[str, str]:
     return {r[0]: r[1] for r in rows}
 
 
+def face_name(f) -> str:
+    """The name a face takes into the file: a confirmed person's, or one an import left on it. Never a mere suggestion."""
+    return (f.person_tag.name if f.person_tag and f.status == "confirmed" else f.region_name or "").strip()
+
+
 def build_photo_payload(photo, tags: list, faces: list, path_names: Optional[dict[str, str]] = None) -> Optional[dict]:
     """Build an exiftool JSON payload dict for one photo.
 
@@ -591,7 +596,7 @@ def build_photo_payload(photo, tags: list, faces: list, path_names: Optional[dic
     for f in faces:
         if f.x is None:
             continue
-        person_name = f.person_tag.name if f.person_tag else (f.region_name or "")
+        person_name = face_name(f)
         if person_name and person_name not in tag_names:
             tag_names.append(person_name)
             tag_paths.append(f"People/{person_name}")
@@ -648,8 +653,8 @@ def build_photo_payload(photo, tags: list, faces: list, path_names: Optional[dic
     for f in faces:
         if f.x is None or not img_w or not img_h:
             continue
-        person_name = f.person_tag.name if f.person_tag else (f.region_name or "")
-        if not person_name.strip():
+        person_name = face_name(f)
+        if not person_name:
             continue
         cx, cy, nw, nh = box_to_region(f.x, f.y, f.w, f.h, photo.orientation, img_w, img_h)
         face_regions.append({

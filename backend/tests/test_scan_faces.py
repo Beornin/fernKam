@@ -42,7 +42,7 @@ async def run(n=24, redo=False, cancel_after=None, limit=3):
         await asyncio.sleep(0.05)
         log.now -= 1
         log.seen.append(pid)
-        return [object()] * (1 if pid % 2 else 0), None   # odd photos have one face
+        return [object()] * (1 if pid % 2 else 0)   # odd photos have one face
 
     async def sweep(db):
         log.swept += 1
@@ -64,9 +64,9 @@ async def run(n=24, redo=False, cancel_after=None, limit=3):
             log.state = status
             finished.set()
 
-    saved = (photos._detect_and_suggest, faces._auto_confirm_sweep, session.async_session_factory,
+    saved = (photos.detect_new_faces, faces._auto_confirm_sweep, session.async_session_factory,
              task_manager.create_task, task_manager.get_task, task_manager.update_task)
-    photos._detect_and_suggest, faces._auto_confirm_sweep, session.async_session_factory = detect, sweep, factory
+    photos.detect_new_faces, faces._auto_confirm_sweep, session.async_session_factory = detect, sweep, factory
     task_manager.create_task, task_manager.get_task, task_manager.update_task = create_task, get_task, update_task
     try:
         db = FakeDB(n)
@@ -78,7 +78,7 @@ async def run(n=24, redo=False, cancel_after=None, limit=3):
         await asyncio.sleep(0.2)
         return r, db, log
     finally:
-        (photos._detect_and_suggest, faces._auto_confirm_sweep, session.async_session_factory,
+        (photos.detect_new_faces, faces._auto_confirm_sweep, session.async_session_factory,
          task_manager.create_task, task_manager.get_task, task_manager.update_task) = saved
 
 

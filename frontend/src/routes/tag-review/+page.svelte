@@ -55,16 +55,17 @@
 	);
 	const markMeansRight = $derived(tab === 'rejected');
 	const unmarkedCount = $derived(photos.length - marked.size);
+	const learned = $derived(!!detail && (!!detail.model || detail.together && detail.counts.approved > 0));
 	const sortOptions = $derived<Record<TagReviewState, [string, string][]>>({
 		unverified: [
 			['date', 'By date'],
-			...(detail?.model ? [['doubtful', 'Most doubtful first'], ['score', 'Most likely first']] as [string, string][] : []),
+			...(learned ? [['doubtful', 'Most doubtful first'], ['score', 'Most likely first']] as [string, string][] : []),
 			...(vision.ready ? [['vision_no', 'Vision model disputes first']] as [string, string][] : []),
 		],
 		suggested: [['score', 'Best first'], ['vision_yes', 'Vision model agrees first'], ['date', 'By date']],
 		approved: [
 			['date', 'By date'], ['recent', 'Recently approved'],
-			...(detail?.model ? [['doubtful', 'Most doubtful first']] as [string, string][] : []),
+			...(learned ? [['doubtful', 'Most doubtful first']] as [string, string][] : []),
 			...(vision.ready ? [['vision_no', 'Vision model disputes first']] as [string, string][] : []),
 		],
 		rejected: [['recent', 'Recently rejected']],
@@ -367,7 +368,7 @@
 		<h1 class="text-base font-semibold text-zinc-100">Tag Review</h1>
 		{#if summary}
 			<span class="text-xs text-amber-300 bg-amber-400/10 px-2 py-0.5 rounded-full">{summary.unverified.toLocaleString()} to verify</span>
-			<span class="text-xs text-violet-300 bg-violet-400/10 px-2 py-0.5 rounded-full">{summary.suggested.toLocaleString()} suggestions</span>
+			<span class="text-xs text-violet-300 bg-violet-400/10 px-2 py-0.5 rounded-full" title="Species are not in this count: they have Wildlife review">{summary.suggested.toLocaleString()} suggestions</span>
 			<span class="text-xs text-zinc-400 bg-zinc-800 px-2 py-0.5 rounded-full">{summary.approved.toLocaleString()} approved · {summary.models} {summary.models === 1 ? 'tag' : 'tags'} learning</span>
 		{/if}
 		<div class="ml-auto flex items-center gap-2">
@@ -466,8 +467,11 @@
 
 					<!-- What the model knows -->
 					<div class="mb-4 rounded-lg border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-400 flex items-center gap-3 flex-wrap">
-						<Brain size={14} class={detail.model ? 'text-emerald-400' : 'text-zinc-600'} />
-						{#if detail.model}
+						<Brain size={14} class={learned ? 'text-emerald-400' : 'text-zinc-600'} />
+						{#if learned && !detail.model}
+							<span>fernKam learns the species together, from every photo you approved or rejected, a few seconds after you do.</span>
+							<a href="/wildlife" class="text-sky-300 hover:underline">Wildlife review</a>
+						{:else if detail.model}
 							<span>
 								Learning from <b class="text-zinc-200">{detail.learning_positives}</b> approved and
 								<b class="text-zinc-200">{detail.learning_negatives}</b> rejected photos.
@@ -478,7 +482,7 @@
 								{/if}
 							</span>
 						{:else if detail.learning_positives < detail.min_positives}
-							<span>Approve <b class="text-zinc-200">{detail.min_positives - detail.learning_positives}</b> more photos and fernKam starts learning this tag.</span>
+							<span>{#if detail.together}Approve a first photo and fernKam starts looking for more.{:else}Approve <b class="text-zinc-200">{detail.min_positives - detail.learning_positives}</b> more photos and fernKam starts learning this tag.{/if}</span>
 							{#if detail.name_models.length}
 								<button onclick={findByName} disabled={finding}
 									class="px-2 py-1 rounded bg-violet-700/80 hover:bg-violet-600 text-white flex items-center gap-1 disabled:opacity-50"
@@ -489,7 +493,7 @@
 						{:else}
 							<span>Ready to learn from {detail.learning_positives} approved photos.</span>
 						{/if}
-						{#if detail.learning_positives >= detail.min_positives}
+						{#if detail.learning_positives >= detail.min_positives && !detail.together}
 							<button onclick={learnNow} disabled={learning}
 								class="ml-auto px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 flex items-center gap-1 disabled:opacity-50">
 								<RefreshCw size={11} class={learning ? 'animate-spin' : ''} /> {detail.model ? 'Relearn now' : 'Learn now'}
@@ -520,9 +524,9 @@
 							<Globe size={12} class={detail.species ? 'text-emerald-400' : 'text-zinc-600'} />
 							{#if detail.species}
 								<span>
-									Range prior: <b class="text-zinc-200">{detail.species.common_name ?? detail.species.scientific_name}</b>
+									{detail.together ? 'GBIF' : 'Range prior'}: <b class="text-zinc-200">{detail.species.common_name ?? detail.species.scientific_name}</b>
 									{#if detail.species.common_name}<i class="text-zinc-400">{detail.species.scientific_name}</i>{/if}
-									({detail.species.class_name}) · GBIF data for {detail.species.places_with_data} of {detail.species.places} places{#if detail.species.places_with_data < detail.species.places}; the rest comes when it next learns{/if}
+									({detail.species.class_name}) · GBIF data for {detail.species.places_with_data} of {detail.species.places} places{#if !detail.together && detail.species.places_with_data < detail.species.places}; the rest comes when it next learns{/if}
 								</span>
 								<button onclick={unlinkSpecies} class="px-1.5 py-0.5 rounded text-zinc-500 hover:text-red-400"
 									title="Drop the range prior, e.g. for a species you photograph in zoos">Unlink</button>
@@ -566,7 +570,7 @@
 							<Check size={32} />
 							<p class="text-sm">
 								{tab === 'unverified' ? 'Every photo with this tag is checked'
-									: tab === 'suggested' ? (detail.model ? 'No suggestions right now'
+									: tab === 'suggested' ? (learned ? 'No suggestions right now'
 										: detail.name_models.length ? 'Use "Find by name" above to look for this tag' : 'Suggestions appear once this tag is learning')
 									: tab === 'approved' ? 'Nothing approved yet' : 'Nothing rejected'}
 							</p>

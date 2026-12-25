@@ -33,7 +33,7 @@ src/fernkam/
 │   ├── schemas.py       Pydantic response models
 │   └── routers/         photos, albums, tags, people, faces/, media, sync/ (scan, metadata,
 │                        maintenance, tasks), dedup, stacks, workflows, semantic, geocode,
-│                        outside_changes, tag_review, backup, logs, debug
+│                        outside_changes, tag_review, wildlife, cull, backup, logs, debug
 ├── services/
 │   ├── photo_query.py   The one photo filter/search/sort/keyset-cursor builder (grid, search,
 │   │                    debug EXPLAIN)
@@ -48,7 +48,9 @@ src/fernkam/
 │   ├── index_setup.py   Idempotent startup indexes + per-database planner settings
 │   └── *_setup.py       Idempotent startup DDL for tables created outside Alembic
 ├── task_manager.py      Background task registry (the `tasks` table + in-memory cache)
-├── face_processor.py    InsightFace detection/embedding, pgvector similarity helpers
+├── face_processor.py    InsightFace: where the faces are, and a 512-number print of each
+├── face_match.py        who each unreviewed face is, and how sure that is (Face Review)
+├── species_match.py     which species each photo shows, and how sure that is (Wildlife Review)
 ├── clip_embed.py        CLIP ViT-B/32 image/text towers via onnxruntime (downloaded on first use)
 ├── tag_learning.py      per-tag ensembles learned from approved/rejected tags (Tag Review)
 ├── embed_models.py      extra image models (SigLIP 2, BioCLIP 2): registry, download, ONNX runtime
@@ -69,7 +71,7 @@ src/fernkam/
 ## Things worth knowing before changing code
 
 **Startup** (`api/app.py` lifespan): Alembic `upgrade head`, connectivity check, pgvector
-columns/HNSW indexes, `app_logs`/`tasks`/`person_centroids`/`face_clusters` tables, index
+columns, `app_logs`/`tasks`/`face_clusters` tables, index
 maintenance, then any tasks left "running" by a previous process are marked cancelled. Then a
 background library scan refreshes from disk (`SCAN_ON_STARTUP`), the library watcher starts
 (`WATCH_LIBRARY`), and InsightFace warms up. Every step is idempotent and logs instead of
@@ -113,6 +115,20 @@ only) and scored by a model that never saw them. That call is made on appearance
 ordinary photo at the heron's marsh in season dropped out of the negatives and got
 suggested.
 
+**Faces and species are matched in memory, not in SQL.** `face_match` and `species_match` hold the
+vectors in numpy arrays (about 250 and 190 MB for 82,000 faces and 125,000 photos) and compare every
+open one with everything known at once, which took one query per face or photo before. Both
+catch up with the database when asked, so an endpoint never has to tell them what it changed: it
+saves, then calls `relearn_soon()` (faces) or `species_match.refresh_soon()`. Both gather evidence for
+the likeliest few people or species, then a small gradient-boosted model, trained on what the user
+approved with the photo's own day or shoot left out, turns it into a probability. Each also learns
+from known faces or photos whose own person or species is hidden, or it would never answer "none of
+these". Faces answer from memory (`face_scores`); species guesses are saved as rows of
+`tag_suggestions` (source `model`, or `doubt` for an approved photo that looks like another species), so
+Cull, File shoots and Tag Review just read them. `not_person_ids` and `tag_rejections` hold what
+you said something is *not*. Confirming is the only thing that writes a name: `face_name()` never
+puts a suggestion in a file.
+
 **Context experts** (`photo_context`, `species_range`) are `ContextSpace`s: features computed
 from `latitude`, `longitude` and `taken_at` (and, for range, `gbif_cell_counts`) instead of
 fetched vectors. Place is Gaussian bumps at 30 and 300 km around k-means centres of the
@@ -152,8 +168,8 @@ whole chain from scratch.
 **Background tasks.** Long jobs are `asyncio` tasks started from an endpoint, tracked through
 `task_manager` (`create_task` / `update_task`), and visible on the Tasks page. They open their
 own sessions (the request's session closes when the handler returns). Loops should check
-`task.status == "cancelled"` between batches. Four task types touch files (`FILE_MUTATING_TASKS`:
-the library scan and three workflows), and `create_task` refuses to start one while another is
+`task.status == "cancelled"` between batches. Five task types touch files (`FILE_MUTATING_TASKS`:
+the library scan, three workflows and removing duplicates), and `create_task` refuses to start one while another is
 still working. Cancelling one only takes effect once its work actually stops. Endpoints that move
 files without a task (promote to portfolio) call `task_manager.ensure_no_file_task()`.
 
@@ -208,6 +224,8 @@ Standalone scripts; each prints `ok - ...` or raises:
 | `test_sync_merge.py`: three-way metadata merge rules | no |
 | `test_move_match.py`: moved/renamed files matched by content hash | no |
 | `test_scan_root.py`: scans stay inside `LIBRARY_ROOT` | no |
+| `test_face_sweep.py`: who a face is: suggested, named or left alone, "not them", groups, undo | yes (temp tables) |
+| `test_species_match.py`: which species a photo shows, doubts, corrections and moving them | yes (temp tables) |
 | `test_tag_learning.py`: tag classifier: calibration, rejections, held-out weak scores | no |
 | `test_tag_ensemble.py`: per-tag model weights, missing vectors, reliable-negative pass | no |
 | `test_embed_models.py`: ONNX runtime: preprocessing from config, output pick, fp16, text | no |

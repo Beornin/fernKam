@@ -1,10 +1,10 @@
 // Where you can go: the rail, its Tools menu, and Ctrl+K all read these lists.
 import {
 	Activity, FolderOpen, FolderInput, Tags, ScanFace, Sparkles, Database, Copy, CalendarClock,
-	CalendarDays, Layers, Workflow, FileDiff, RefreshCw, Bug, Settings, Wrench, Star, MapPin, Search,
+	CalendarDays, Layers, Workflow, FileDiff, RefreshCw, Bug, Settings, Wrench, Star, MapPin, Search, PawPrint,
 } from '@lucide/svelte';
 
-export interface NavItem { href: string; label: string; icon: typeof Activity; badge?: 'shoots' | 'unverified' | 'faces' | 'outside' }
+export interface NavItem { href: string; label: string; icon: typeof Activity; badge?: 'shoots' | 'unverified' | 'wildlife' | 'faces' | 'outside' }
 
 /** Rail, top group. Library is the Photos page: its tabs (Albums, Tags, Search...) sit in its sidebar. */
 export const railMain: NavItem[] = [
@@ -16,6 +16,7 @@ export const railMain: NavItem[] = [
 export const railQueues: NavItem[] = [
 	{ href: '/file-shoots', label: 'File shoots', icon: FolderInput, badge: 'shoots' },
 	{ href: '/tag-review', label: 'Tag review', icon: Tags, badge: 'unverified' },
+	{ href: '/wildlife', label: 'Wildlife', icon: PawPrint, badge: 'wildlife' },
 	{ href: '/review', label: 'Face review', icon: ScanFace, badge: 'faces' },
 ];
 

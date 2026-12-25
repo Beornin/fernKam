@@ -55,10 +55,8 @@ async def _start(step: str, db, folder: str, redo_faces: bool = False) -> tuple[
     elif step == "crops":
         r = await admin.backfill_crops(db, album_path=folder, redo=True)
     elif step == "matching":
-        from fernkam.api.routers.faces._helpers import _rebuild_person_centroids
         from fernkam.api.routers.faces.suggestions import auto_confirm_all_faces
-        await _rebuild_person_centroids(db)
-        r = await auto_confirm_all_faces(since=None)
+        r = await auto_confirm_all_faces()
     elif step == "tags":
         from fernkam.api.routers.tag_review import train_all
         r = await train_all(db, check=False)

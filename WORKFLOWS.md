@@ -15,8 +15,9 @@ The short version:
   preview first or ask for confirmation.
 - **Deleting means the Recycle Bin.** Trash and duplicate auto-clean use the system trash, and
   the catalogue row is kept but hidden (`status = 0`).
-- **Only tags you have checked teach fernKam.** Tags from files and imports start unverified.
-  Approving and rejecting them on **Tag Review** is what the tag models learn from.
+- **Only what you have checked teaches fernKam.** Tags from files and imports start unverified.
+  What you approve and reject on **Tag Review**, **Wildlife Review** and **Face Review** is what it
+  learns from.
 - **Edits made outside fernKam are honoured.** fernKam refreshes from disk at every start and
   watches the library while running. Other programs' changes are merged in, you're told about
   them on **Changed outside fernKam**, and files moved or renamed elsewhere keep their tags.
@@ -110,31 +111,84 @@ photo still works anywhere.
 1. Decodes the image (RAW files are skipped) and runs InsightFace (`buffalo_l`) on the GPU if
    available, otherwise the CPU. Detections below `MIN_DET_SCORE` or smaller than
    `MIN_FACE_PX` are dropped.
-2. Each face's 512-d embedding is compared with pgvector against *ignored* faces (a match there
-   means it's ignored too) and against *confirmed* faces:
-   - similar enough to a known person → **suggested**, or **confirmed** automatically above the
-     threshold set by the sensitivity slider (Settings);
-   - otherwise → **unconfirmed**, waiting in Face Review.
-3. A 200 px face crop is stored with the face, so review pages never re-read the original.
-4. The photo is stamped as scanned, so it isn't scanned again.
+2. A 512-number print of the face and a 200 px crop are stored with it, so review pages never
+   re-read the original.
+3. The photo is stamped as scanned, so it isn't scanned again.
+4. When all photos are done, every unreviewed face is matched (below).
 
 | Database | Files | Disk reads |
 |---|---|---|
-| Face rows (box, embedding, crop, status); photo "scanned" stamp | none | the original image |
+| Face rows (box, print, crop); photo "scanned" stamp | none | the original image |
 
-## Name, confirm, ignore or delete faces
+## Who is it? How faces get their names
 
-**User action:** Face Review (per person, or *Unknown faces* clusters), lightbox face overlay.
+**User action:** none: it runs after a scan, and within seconds of everything you decide about a
+face. **Auto Sweep** on Face Review first learns afresh from everyone you have named.
 
-**What happens:** updates the face's person and status and flags the photo "needs sync".
-Confirming faces also refreshes that person's reference centroid and looks for further
-unreviewed faces of the same person. **Auto-confirm** sweeps the queue using k-NN votes over
-confirmed faces. **Rebuild clusters** groups similar unknown faces so a whole group can be
-named at once.
+**What happens:** each unreviewed face is weighed against each person:
+
+- how alike it is to their faces from other days (the closest one, and their average) and from the
+  same day;
+- how near in time to photos of them it was taken, and how often they are in that folder;
+- how big, sharp and clear it is;
+- how alike it is to faces you ignored, and to faces you said are not that person.
+
+What each of these is worth is learned from the faces you confirmed and ignored. So the answer is a
+real chance, and it can be "no one you know". (With fewer than 2,000 named faces, only likeness counts.)
+
+| How sure it is | What happens |
+|---|---|
+| 5% or more | listed for that person, under *Less likely* |
+| 50% or more | **suggested**: *Everyone*, and the person's *Suggested* |
+| the level set in Settings, 95% to 99.9% | **named** without asking, if it is also like a face *you* named; listed under *Recently auto-confirmed* |
+
+- One person, one face per photo (a "twins" tag may repeat), and nobody before they were born
+  (`PERSON_MIN_DATES`). When a photo is tagged with someone and has no face of theirs yet, its
+  faces are likelier to be them.
+- A face is never ignored without asking: one like a face you ignored is *suggested* as Ignored.
+- "Not them" is never offered again for that face, and the faces that look like it become less
+  likely to be them too.
+- After a bulk confirm the look-alikes are only suggested, never named: nobody looked at each face.
+- Faces like no one you know are grouped, one group per person (*Unknown faces*).
+
+A suggestion is never written into a file. A name the app gave goes in when you OK it, or with the
+next thing you change on that photo.
 
 | Database | Files | Disk reads |
 |---|---|---|
-| Face rows, person centroids, clusters; "needs sync" flag | none | none |
+| The person, status and sureness of unreviewed faces; groups of unknown faces | none | none (prints are kept in memory, about 250 MB for 82,000 faces) |
+
+## Face Review
+
+**User action:** Face Review (left rail). Pick on the left what to go through:
+
+- **Everyone**: every likely face, by person. The quickest way through.
+- **Unknown faces**: people you have not named, whoever was photographed on the most days first.
+  *Name…* names the whole group; **✕** takes a wrong face out of it first. *Ignore tiny* ignores
+  faces under 50 px; *Regroup* groups them again.
+- **Recently auto-confirmed**: what the app named, newest day first, the least sure on top.
+- **Ignored** and **every person**, with the number of faces that could be them: *To review*, and
+  *Confirmed* to look through the ones they have.
+- **Folders** (the other tab): one folder at a time.
+
+*Sure ≥* sets which faces **Confirm all** takes. Click or drag to select, Shift-click for a run,
+double-click to open the photo. **Whole photo** shows each face in its picture with a box around it.
+
+| Key | On the selected faces, or the one in focus |
+|---|---|
+| Enter, A | confirm, as the heading says |
+| W | not them |
+| O | someone else (or a new person) |
+| I / D | ignore / delete |
+| X | skip for now |
+| Ctrl+Z, Ctrl+A, ← → | undo, select all, move |
+
+Faces can also be named, changed or deleted in the viewer. What you decide flags the photo "needs
+sync" if its file may hold the name.
+
+| Database | Files | Disk reads |
+|---|---|---|
+| The face's person and status, and who you said it is not; "needs sync" flag | none (see *Hand edits write themselves*) | none |
 
 ---
 
@@ -209,6 +263,40 @@ puts it back and flags the photo for write-back. Dismissing an entry changes not
 
 ---
 
+## Wildlife Review
+
+**User action:** Wildlife (left rail). Photos without a species, under the one they look like.
+It is Face Review's screen, with the same slider, selecting and keys (**W** not this species, **O**
+another species, **I** not wildlife). On the left:
+
+- **Everything**: every photo that is likely some species, by species. The first tile of each shows
+  photos you approved as that species, to compare with.
+- **Might be wrong**: photos you approved as one species that look like another. *It's …* changes the
+  tag, *Right as it is* keeps it and is not asked again.
+- **Every species**, with the number of photos that could be it (5% or more), and **Folders**.
+
+Approving gives the tag to every version of the shot (NEF, JPG, DNG, edit). **O** finds any species,
+and makes the tag if there is none. A photo you say is another species than its folder's keeps your
+species; its files move only when you press **Move … to their species' folder**, which first lists what
+goes where.
+
+**How it knows.** It learns all your species together, from the photos you approved: what each one
+looks like to BioCLIP 2 (light, pose and background count less), the closest approved photo of it and
+the closest photo that is *not* it, how many you have, and what the photos like it from the same shoot
+look like. It learns how much each of these is worth from shoots it had not seen, so "90%" means right
+nine times in ten, and it can say "none of these". Every approval, "not this species" and "not
+wildlife" counts within about ten seconds. Nothing is tagged without you.
+
+It needs BioCLIP 2 (Tag Review → Models) and 200 photos with an approved species, of ten species or
+more; until then each species learns by itself, as other tags do (Tag Review). Cull's *Species* panel
+and File shoots show the same guesses.
+
+| Database | Files | Disk reads |
+|---|---|---|
+| `photo_tags` (approved), `tag_rejections`, `tag_suggestions`; "needs sync" flag | none; **originals moved** by *Move … to their species' folder* | thumbnails |
+
+---
+
 ## Tag Review
 
 **User action:** Tag Review (left rail). Pick a tag; work through its tabs:
@@ -244,6 +332,8 @@ another: photos, approvals and child tags move over (children with the same name
   set it finds in testing, how often it agrees with your decisions, and the share of its
   suggestions you accepted (the real accuracy). **Learn all tags** retrains every tag in the
   background, which also finds suggestions among newly imported photos.
+- **Species** are the exception: they are learned together and have their own page, *Wildlife
+  Review*. Their suggestions still show when you open one here, but don't count in the totals.
 
 Suggestions need photos in the search index (Picture search). The model's suggestions stay
 suggestions until you accept them.
@@ -280,6 +370,8 @@ tag's ensemble as a third context expert, so its weight is learned per tag. Phot
 and when the species is not recorded get a red *not here* badge (amber *rare* below 0.2% of the
 class's records), and find-by-name skips them. **Unlink** drops the prior (a zoo species, say);
 renaming the Latin name links it again. Range data for new places comes at the next learn.
+Once Wildlife Review guesses the species, the badge is all that is left of this for them: tested there,
+place, season and range made no guess better.
 Only aggregate counts are fetched, never anything about your photos beyond the boxes asked about.
 
 **Find by name** (a tag that is not learning yet). The models that have a text tower (CLIP,
@@ -408,7 +500,8 @@ left blank, the `PORTFOLIO_FOLDERS` setting's folders):
    alongside the folder's.
 
 Listed, not changed: Latin names GBIF spells differently or has no single match for, folders with
-pictures but no Latin name, and pictures in a species folder already approved as another species.
+pictures but no Latin name, pictures you said are another species than their folder's (Wildlife Review
+moves them), and pictures in a species folder already approved as another species.
 Only what's missing changes, so it's cheap to run after new shoots or folder moves.
 
 | Database | Files | Disk reads |
@@ -425,8 +518,8 @@ press **Cull**. Besides trash, reject, rate and the burst keys:
 
 - **T** marks the photo **To do** (a fact tag): something to come back to, an edit in Affinity Photo
   say. Right-click › *Mark To do* / *Clear To do* does it in the grid.
-- The **Species** panel shows what the photo looks like: the species of its 40 nearest photos that
-  already carry an approved species tag, by BioCLIP 2 (else CLIP), as a share of their votes. **S**
+- The **Species** panel shows which species the photo could be and how sure that is (see *Wildlife
+  Review*), until it has one. **S**
   searches every species by name; or browse Wildlife's groups (Birds › … › species). A pick applies
   to *this photo*, *its burst* or *all kept* (not rejected) photos here, and goes on **every version
   of the shot**: the NEF, its PureRAW `jpg/` copy, its `dng/`, an `edited_` copy. **A** repeats the
@@ -495,10 +588,10 @@ removed in the panel or viewer, a face named, confirmed or deleted, To do or a s
 Cull, the Flickr tag, Export for Flickr, accepting suggested tags, Restore my values) is written
 into its file about 8 seconds after the photo was last touched, one file at a time, exactly as DB →
 Files would (outside edits merged first). The viewer's **File** row shows *Writing in a few
-seconds…*, then *Up to date* with the time. Bulk jobs (Tag Review, Learn all, face auto-confirm,
-Portfolio keywords, tag rename / merge, date inference) and any edit touching more than 50 photos
-stay batch: *Pending: Maintenance › DB → Files*. Nothing is lost if fernKam closes first or a file
-job is running: the photo simply stays pending.
+seconds…*, then *Up to date* with the time. Bulk jobs (Tag Review, Learn all, Portfolio keywords,
+tag rename / merge, date inference) and any edit touching more than 50 photos stay batch: *Pending:
+Maintenance › DB → Files*. Nothing is lost if fernKam closes first or a file job is running: the
+photo simply stays pending.
 
 | Database | Files | Disk reads |
 |---|---|---|

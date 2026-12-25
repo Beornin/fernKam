@@ -21,13 +21,16 @@ from fastapi import APIRouter, Body, HTTPException, Query
 from sqlalchemy import text
 
 from fernkam.background import spawn
-from fernkam import camera_tags, embed_index, embed_models, photo_context, species_range, species_status, tag_learning, vision_check
+from fernkam import camera_tags, embed_index, embed_models, photo_context, species_match, species_range, species_status, tag_learning, vision_check
 from fernkam.api.deps import DB
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 State = Literal["unverified", "suggested", "approved", "rejected"]
+# The suggestions counted here: a species' are counted on Wildlife Review (and still shown when you open the species)
+SUGGESTED = f"""tag_suggestions s JOIN tags t ON t.id = s.tag_id
+    WHERE s.source = 'name' OR s.source = 'model' AND NOT ({species_match.SPECIES})"""
 
 
 async def _tag(db, tag_id: int):
@@ -65,18 +68,18 @@ def _model_out(row) -> dict | None:
 
 @router.get("/summary")
 async def summary(db: DB) -> dict:
-    row = (await db.execute(text("""
+    row = (await db.execute(text(f"""
         SELECT
           (SELECT count(*) FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id
             WHERE NOT t.is_person AND NOT t.is_fact AND pt.verified_at IS NULL) AS unverified,
           (SELECT count(*) FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id
             WHERE NOT t.is_person AND NOT t.is_fact AND pt.verified_at IS NOT NULL) AS approved,
-          (SELECT count(*) FROM tag_suggestions) AS suggested,
+          (SELECT count(*) FROM {SUGGESTED}) AS suggested,
           (SELECT count(*) FROM tag_rejections) AS rejected,
           (SELECT count(*) FROM tag_models) AS models,
           (SELECT count(*) FROM photos p WHERE p.status = 1 AND {tag_learning._HAS_VECTOR}) AS embedded,
           (SELECT count(*) FROM photos WHERE status = 1) AS photos
-    """.replace("{tag_learning._HAS_VECTOR}", tag_learning._HAS_VECTOR)))).one()
+    """))).one()
     return {**row._asdict(), "min_positives": tag_learning.MIN_POSITIVES}
 
 
@@ -84,14 +87,14 @@ async def summary(db: DB) -> dict:
 async def list_tags(db: DB) -> list[dict]:
     """Every tag, busiest first. Tags nobody has used yet come last: they can
     still be found by name."""
-    rows = (await db.execute(text("""
+    rows = (await db.execute(text(f"""
         WITH c AS (
             SELECT tag_id,
                    count(*) FILTER (WHERE verified_at IS NULL) AS unverified,
                    count(*) FILTER (WHERE verified_at IS NOT NULL) AS approved
             FROM photo_tags GROUP BY tag_id
         ),
-        s AS (SELECT tag_id, count(*) AS n FROM tag_suggestions GROUP BY tag_id),
+        s AS (SELECT s.tag_id, count(*) AS n FROM {SUGGESTED} GROUP BY s.tag_id),
         r AS (SELECT tag_id, count(*) AS n FROM tag_rejections GROUP BY tag_id)
         SELECT t.id, t.name, t.path::text AS path,
                COALESCE(c.unverified, 0) AS unverified, COALESCE(c.approved, 0) AS approved,
@@ -121,7 +124,7 @@ async def tag_detail(tag_id: int, db: DB) -> dict:
         SELECT
           (SELECT count(*) FROM photo_tags WHERE tag_id = :t AND verified_at IS NULL) AS unverified,
           (SELECT count(*) FROM photo_tags WHERE tag_id = :t AND verified_at IS NOT NULL) AS approved,
-          (SELECT count(*) FROM tag_suggestions WHERE tag_id = :t) AS suggested,
+          (SELECT count(*) FROM tag_suggestions WHERE tag_id = :t AND source <> 'doubt') AS suggested,
           (SELECT count(*) FROM tag_rejections WHERE tag_id = :t) AS rejected
     """), {"t": tag_id})).one()
     model = (await db.execute(text(
@@ -136,6 +139,8 @@ async def tag_detail(tag_id: int, db: DB) -> dict:
         "learning_positives": positives, "learning_negatives": negatives,
         "min_positives": tag_learning.MIN_POSITIVES,
         "model": _model_out(model),
+        # A species is learned with all the others, on Wildlife Review (species_match)
+        "together": await species_match.answers_for(db, tag_id),
         "found_by_name": by_name,
         "name_models": await tag_learning.name_models(db),
         "vision": await vision_check.agreement(db, tag_id),
@@ -176,7 +181,7 @@ async def tag_photos(
         order = {"recent": "x.verified_at DESC, p.id DESC",
                  "doubtful": "x.model_score ASC NULLS LAST, p.id"}.get(sort, "p.taken_at NULLS LAST, p.id")
     elif state == "suggested":
-        src = ("tag_suggestions x", "x.tag_id = :t", "x.score")
+        src = ("tag_suggestions x", "x.tag_id = :t AND x.source <> 'doubt'", "x.score")
         order = "p.taken_at NULLS LAST, p.id" if sort == "date" else "x.score DESC, p.id"
     else:
         src = ("tag_rejections x", "x.tag_id = :t", "NULL::real")
@@ -496,22 +501,24 @@ async def set_vision(
 
 @router.post("/train-all")
 async def train_all(db: DB, check: bool = Body(False, embed=True)) -> dict:
-    """Relearn every tag with enough approved photos, as a background task.
+    """Relearn every tag with enough approved photos, as a background task: the
+    species together (species_match), then the other tags one by one.
     Also picks up newly imported photos for suggestions. With check=true, the
     vision model then double-checks each tag's best new suggestions."""
     from fernkam.task_manager import task_manager
 
     tag_ids = await tag_learning.trainable_tags(db)
-    if not tag_ids:
+    if not tag_ids and not await species_match.in_use(db):
         return {"task_id": None, "tags": 0,
                 "message": f"No tag has {tag_learning.MIN_POSITIVES} approved photos yet"}
     task_id = await task_manager.create_task(
-        "tag_learning", f"Learning {len(tag_ids)} tags from your reviews…")
+        "tag_learning", "Learning your tags from your reviews…")
 
     async def _run() -> None:
         from fernkam.db.session import async_session_factory
 
         done = suggestions = failed = 0
+        together = False
         try:
             async with async_session_factory() as bdb:
                 # New species' IUCN / introduced status, and the Status fact tags
@@ -526,6 +533,13 @@ async def train_all(db: DB, check: bool = Body(False, embed=True)) -> dict:
                 except Exception:  # noqa: BLE001 — learn without fresh status
                     logger.warning("species status update failed", exc_info=True)
                     await bdb.rollback()
+                await task_manager.update_task(task_id, message="Learning all species together…")
+                try:
+                    together = await species_match.refresh(bdb, learn=True)
+                except Exception:  # noqa: BLE001
+                    logger.exception("learning the species failed")
+                    await bdb.rollback()
+                    failed += 1
                 for tid in tag_ids:
                     task = await task_manager.get_task(task_id)
                     if task and task.status == "cancelled":
@@ -541,11 +555,11 @@ async def train_all(db: DB, check: bool = Body(False, embed=True)) -> dict:
                     await task_manager.update_task(
                         task_id, message=f"Learning tags… {done}/{len(tag_ids)}",
                         progress={"done": done, "total": len(tag_ids)})
-            msg = f"Learned {done - failed} tags; {suggestions:,} suggestions to review"
+            msg = f"Learned {'the species and ' if together else ''}{done - failed} tags; {suggestions:,} suggestions to review"
             if failed:
                 msg += f" ({failed} failed, see Logs)"
             if check:
-                msg += await _check_after_learning(task_id, tag_ids)
+                msg += await _check_after_learning(task_id)
             t = await task_manager.get_task(task_id)
             stopped = bool(t and t.status == "cancelled")   # Cancel during the vision check
             await task_manager.update_task(task_id, status="cancelled" if stopped else "completed",
@@ -563,7 +577,7 @@ async def train_all(db: DB, check: bool = Body(False, embed=True)) -> dict:
 CHECK_PER_TAG = 10
 
 
-async def _check_after_learning(task_id: str, tag_ids: list[int]) -> str:
+async def _check_after_learning(task_id: str) -> str:
     """Learn all → vision check: each tag's best unchecked suggestions."""
     from fernkam.db.session import async_session_factory
     from fernkam.task_manager import task_manager
@@ -577,6 +591,8 @@ async def _check_after_learning(task_id: str, tag_ids: list[int]) -> str:
             return bool(t and t.status == "cancelled")
 
         checked = 0
+        tag_ids = (await bdb.execute(text(
+            "SELECT tag_id FROM tag_suggestions WHERE source <> 'doubt' GROUP BY 1 ORDER BY count(*) DESC, 1"))).scalars().all()
         for i, tid in enumerate(tag_ids):
             if await is_cancelled():
                 break

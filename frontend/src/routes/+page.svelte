@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { ask } from '$lib/dialog.svelte';
-	import { Download, RefreshCw, Save, RotateCcw, FileSearch, FolderInput, Tags, ScanFace, FileDiff, Star, Database, Workflow, Loader2 } from '@lucide/svelte';
+	import { Download, RefreshCw, Save, RotateCcw, FileSearch, FolderInput, Tags, PawPrint, ScanFace, FileDiff, Star, Database, Workflow, Loader2 } from '@lucide/svelte';
 	import { onMount } from 'svelte';
 	import { api } from '$lib/api';
 	import { waitingStore, refreshWaiting } from '$lib/waiting';
@@ -151,7 +151,7 @@
 
 	const w = $derived($waitingStore);
 	const plural = (x: number, one: string) => `${x.toLocaleString()} ${one}${x === 1 ? '' : 's'}`;
-	const nothingWaiting = $derived(!!w && !w.shoots && !w.todo && !w.unverified && !w.suggestions && !w.faces && !w.outside);
+	const nothingWaiting = $derived(!!w && !w.shoots && !w.todo && !w.unverified && !w.suggestions && !w.wildlife && !w.faces && !w.outside);
 	function ago(date: string): string {
 		const days = Math.round((Date.now() - new Date(`${date}T12:00`).getTime()) / 864e5);
 		return days <= 0 ? 'today' : days === 1 ? 'yesterday' : `${days} days ago`;
@@ -183,6 +183,7 @@
 				{#if w.shoots}{@render queue(FolderInput, 'File shoots', `${plural(w.shoots, 'shoot')}, ${plural(w.shots, 'shot')} waiting to be filed`, '/file-shoots', 'File shoots', true)}{/if}
 				{#if w.todo}{@render queue(Star, 'To do', `${plural(w.todo, 'photo')} marked to come back to`, `/photos?tab=tags&tag_id=${w.todo_tag_id}`, 'Open')}{/if}
 				{#if w.unverified || w.suggestions}{@render queue(Tags, 'Tag review', `${plural(w.unverified, 'tag')} to verify, ${plural(w.suggestions, 'suggestion')}`, '/tag-review', 'Review tags')}{/if}
+				{#if w.wildlife}{@render queue(PawPrint, 'Wildlife review', `${plural(w.wildlife, 'photo')} likely a species`, '/wildlife', 'Review wildlife')}{/if}
 				{#if w.faces}{@render queue(ScanFace, 'Face review', `${plural(w.faces, 'face')} to review`, '/review', 'Review faces')}{/if}
 				{#if w.outside}{@render queue(FileDiff, 'Changed outside fernKam', `${plural(w.outside, 'photo')} picked up`, '/outside-changes', 'See changes')}{/if}
 			{/if}

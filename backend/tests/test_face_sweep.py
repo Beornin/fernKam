@@ -1,284 +1,368 @@
-"""The face matching sweep (faces/_helpers.py _auto_confirm_sweep), with the real centroid rebuild:
+"""Matching faces to people (face_match.py) and what Face Review does with it:
 
-- a saved name stays only while it passes: a face below the suggest threshold loses it, a closer person
-  replaces it, and a good one stays
-- confirming more faces of someone re-matches against them: a face that did not pass is suggested
-- what you accept or ignore while a sweep is running is left as you set it
-- many accepts in a row share one more relearn, and the grid's answer waits for it
-- "Ignored" is matched like a person: a face nearer an ignored one than anyone is suggested as Ignored
-  (very alike: ignored outright), several to a photo, and ignoring a face suggests its look-alikes
-- a face that looks like someone you named is never ignored for you, even if an ignored copy is closer
-- one very alike face of someone counts, not only their average; auto-confirmed faces alone never confirm
-- every face you confirm teaches, whatever it had scored: at once its look-alikes are suggested, and the very
-  alike ones confirmed (not from a bulk accept)
-- Face Review lists everyone, and the number beside a name is what that person's grid holds
+- with few named faces, likeness alone decides: a face is suggested, named outright when the app is sure enough, or
+  left alone, and a saved name that no longer holds comes off
+- confirming more faces of someone counts at once: a face that was no one is suggested, and one that this makes
+  sure is confirmed, but only after a one-by-one confirm
+- the app's own guesses never carry a name further: only a face like one you named is named outright
+- one person, one face per photo (twins may repeat), nobody before they were born, and nobody you said it isn't;
+  nor are the faces more like that one than like any of theirs
+- a photo tagged with someone who has no face in it yet makes a face that is a little like them likelier
+- "Ignored" is matched like a person, several to a photo; a face like someone you named is theirs, not Ignored
+- what you click while a sweep is running stays as you set it
+- the list beside the grid counts what the grid holds, for everyone; folders and "everyone" hold the same faces
+- the ones who keep turning up are grouped, most days first
+- with enough named faces the weighing is learned: it finds people that likeness alone misses, and turns strangers away
 
-Runs against the configured database on session-private TEMP tables that shadow `faces`, `tags` and
-`person_centroids`, inside a transaction that is always rolled back (commits only release a savepoint),
-so nothing real is changed.
+Runs against the configured database on session-private TEMP tables that shadow the real ones, inside a transaction
+that is always rolled back (commits only release a savepoint), so nothing real is read or changed.
 
 Run directly: python backend/tests/test_face_sweep.py
 """
 import asyncio
-import math
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+import numpy as np
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from fernkam.api.routers.faces import _helpers
-from fernkam.api.routers.faces._helpers import _auto_confirm_sweep, _rebuild_person_centroids
-from fernkam.api.routers.faces.suggestions import person_candidates, suggestions_people_list
-from fernkam.config import get_settings
+from fernkam import face_match
+from fernkam.api.routers.faces import _helpers, clusters, crud, suggestions
+from fernkam.api.routers.faces._helpers import _auto_confirm_sweep, face_scores, save_matches
+from fernkam.api.schemas import FaceUpdate
 from fernkam.db.session import get_async_engine
 
-ALICE, BOB, CAROL, ERIN = 1, 2, 3, 4
+ALICE, BOB, TWINS, KID, ERIN = 1, 2, 3, 4, 5
+START = datetime(2020, 1, 1, 12, tzinfo=timezone.utc)
+rng = np.random.default_rng(1)
 
 
-def vec(*xyz: float) -> str:
-    """A 512-number embedding whose first few are these."""
-    return "[" + ",".join(map(str, [*xyz, *[0] * (512 - len(xyz))])) + "]"
+def vec(v) -> str:
+    return "[" + ",".join(f"{x:.6f}" for x in v) + "]"
 
 
-def like(alice: float, bob: float = 0.0) -> str:
-    """A unit vector with these cosine similarities to Alice (along x) and Bob (along y)."""
-    return vec(alice, bob, math.sqrt(1 - alice * alice - bob * bob))
+def someone() -> np.ndarray:
+    v = rng.normal(size=512)
+    return v / np.linalg.norm(v)
 
 
-async def queue() -> None:
-    runs, gate = [], asyncio.Event()
-
-    async def fake(person, seeds):
-        await gate.wait()
-        runs.append(sorted(seeds))
-
-    real, _helpers._relearn_person_bg = _helpers._relearn_person_bg, fake
-    try:
-        _helpers.relearn_soon(ALICE, ["a"])
-        await asyncio.sleep(0)   # the first run has started
-        for face in "bcde":
-            _helpers.relearn_soon(ALICE, [face])
-        gate.set()
-        await _helpers.relearned(ALICE)
-    finally:
-        _helpers._relearn_person_bg = real
-    assert runs == [["a"], ["b", "c", "d", "e"]], runs
+def like(who: np.ndarray, how: float, other: np.ndarray | None = None) -> np.ndarray:
+    """A face this alike to `who`, the rest pointing at `other` or nowhere in particular."""
+    rest = someone() if other is None else other
+    rest = rest - rest @ who * who
+    return how * who + np.sqrt(1 - how * how) * rest / np.linalg.norm(rest)
 
 
 async def main() -> None:
-    await queue()
-    suggest = get_settings().suggest_thresh
-    ok, low = suggest + 0.03, suggest - 0.2   # ok passes but is well short of auto-confirm (0.70 or more)
     ids: dict = {}
-
+    face_match._matcher = face_match.Matcher()
     async with get_async_engine().connect() as conn:
         outer = await conn.begin()
-        try:
-            async with AsyncSession(bind=conn, join_transaction_mode="create_savepoint") as db:
-                await db.execute(text("CREATE TEMP TABLE tags (id int PRIMARY KEY, name text, is_person bool)"))
-                await db.execute(text(
-                    "CREATE TEMP TABLE faces (id uuid PRIMARY KEY, photo_id int, status text, person_tag_id int, "
-                    "embedding_v vector(512), det_score float, w int, h int, blur_score float, "
-                    "best_match_score numeric(5,4), created_at timestamptz, confirmed_by text)"))
-                await db.execute(text(
-                    "CREATE TEMP TABLE person_centroids (person_tag_id int, label int, embedding_v vector(512), "
-                    "face_count int, built_at timestamptz, UNIQUE (person_tag_id, label))"))
-                await db.execute(text("INSERT INTO pg_temp.tags VALUES (1, 'Alice', true), (2, 'Bob', true), (3, 'Carol', true)"))
+        real = _helpers._resolve_person_min_dates, _helpers.relearn_soon, crud.auto_write.queue
+        waiting: list = []
 
-                async def add(name: str, status: str, person, v: str, photo: int = 0) -> None:
+        async def born(db):
+            return {KID: date(2021, 1, 1)}
+
+        _helpers._resolve_person_min_dates, crud.auto_write.queue = born, lambda ids: None
+        crud.relearn_soon = suggestions.relearn_soon = lambda person=None: waiting.append(person)
+        try:
+            async with AsyncSession(bind=conn, join_transaction_mode="create_savepoint", expire_on_commit=False) as db:
+                for table in (
+                    "tags (LIKE tags INCLUDING DEFAULTS)",
+                    "photos (id bigint PRIMARY KEY, album_path text, taken_at timestamptz, file_sync_dirty bool DEFAULT false)",
+                    "photo_tags (photo_id bigint, tag_id int)",
+                    "app_settings (key text PRIMARY KEY, value text)",
+                    "face_clusters (face_id uuid PRIMARY KEY, cluster_id int)",
+                    "faces (LIKE faces INCLUDING DEFAULTS)"):
+                    await db.execute(text(f"CREATE TEMP TABLE {table}"))
+                await db.execute(text("INSERT INTO pg_temp.tags (id, name, path, is_person) VALUES (1, 'Alice', 'P.Alice', true), (2, 'Bob', 'P.Bob', true), "
+                                      "(3, 'Mia and Max - TWINS', 'P.Twins', true), (4, 'Kid', 'P.Kid', true), (5, 'Erin', 'P.Erin', true)"))
+
+                async def add(name: str, status: str, person, v, *, photo: int = 0, day: int = 0, album: str = "A", by: str = "manual") -> None:
                     ids[name] = uuid.uuid4()
+                    photo = photo or 1000 + len(ids)
+                    await db.execute(text("INSERT INTO pg_temp.photos (id, album_path, taken_at) VALUES (:p, :a, :t) ON CONFLICT DO NOTHING"),
+                                     {"p": photo, "a": album, "t": START + timedelta(days=day or 2 * len(ids))})
                     await db.execute(
-                        text("INSERT INTO pg_temp.faces (id, photo_id, status, person_tag_id, embedding_v, w, h) "
-                             "VALUES (:id, :photo, :status, :person, CAST(:v AS vector), 1000, 1000)"),
-                        {"id": ids[name], "photo": photo or len(ids), "status": status, "person": person, "v": v})
+                        text("INSERT INTO pg_temp.faces (id, photo_id, status, person_tag_id, embedding_v, w, h, det_score, blur_score, confirmed_by) "
+                             "VALUES (:id, :photo, :status, :person, CAST(:v AS vector), 200, 200, 0.9, 200, :by)"),
+                        {"id": ids[name], "photo": photo, "status": status, "person": person, "v": vec(v), "by": by if status == "confirmed" else None})
 
                 async def state() -> dict:
                     rows = (await db.execute(text("SELECT id, status, person_tag_id FROM pg_temp.faces"))).all()
                     by_id = {i: (s, p) for i, s, p in rows}
                     return {n: by_id[i] for n, i in ids.items()}
 
-                # ── saved names ──
-                await add("alice", "confirmed", ALICE, vec(1))
-                await add("bob", "confirmed", BOB, vec(0, 1))
-                await add("good", "suggested", ALICE, like(ok))
-                await add("weak", "suggested", ALICE, like(low))
-                await add("other", "suggested", BOB, like(ok, 0.1))      # Alice is closer
-                await add("weak_other", "suggested", BOB, like(low))
-                await add("unnamed", "unconfirmed", None, like(low))
-                await _rebuild_person_centroids(db)
-                result = await _auto_confirm_sweep(db)
-                after = await state()
-                assert after["good"] == ("suggested", ALICE), "a name that passes stays"
-                assert after["weak"] == ("unconfirmed", None), "one that fell below the threshold comes off"
-                assert after["other"] == ("suggested", ALICE), "a closer person replaces the saved name"
-                assert after["weak_other"] == ("unconfirmed", None), "no one passes: no name"
-                assert after["unnamed"] == ("unconfirmed", None)
-                assert result["cleared"] == 2 and result["confirmed"] == 0, result
-                assert (await _auto_confirm_sweep(db))["cleared"] == 0 and await state() == after, "a second sweep is a no-op"
+                async def put(name: str, status: str, person=None) -> None:
+                    await db.execute(text("UPDATE pg_temp.faces SET status = CAST(:s AS text), person_tag_id = :p, confirmed_by = CASE WHEN CAST(:s AS text) = 'confirmed' THEN 'manual' END "
+                                          "WHERE id = :id"), {"s": status, "p": person, "id": ids[name]})
 
-                # ── confirm one more of Alice: a face that did not pass before does now ──
-                await add("new_look", "unconfirmed", None, vec(0.35, 0, 0.45, 0.8216))
-                await _auto_confirm_sweep(db)
-                assert (await state())["new_look"] == ("unconfirmed", None), "0.35 alike: not suggested yet"
-                await add("alice2", "confirmed", ALICE, vec(0, 0, 1))
-                await _rebuild_person_centroids(db, person_ids={ALICE})   # what every accept does
-                await _auto_confirm_sweep(db)
-                assert (await state())["new_look"] == ("suggested", ALICE), "suggested once Alice has a face like it"
+                alice, bob, mia, kid, erin, stranger = (someone() for _ in range(6))
 
-                # ── accept and ignore while a sweep is between reading the faces and writing them ──
-                for lean in (0.0, 0.1, 0.2, 0.3):   # four faces: two averages, so the two votes to auto-confirm
-                    await add(f"carol {lean}", "confirmed", CAROL, vec(0, 0, 0, 0, 1, lean))
-                await _rebuild_person_centroids(db, person_ids={CAROL})
-                await add("accepted", "suggested", CAROL, vec(0, 0, 0, 0, 0.6, 0, 0.8))   # it means to suggest
-                await add("ignored", "unconfirmed", None, vec(0, 0, 0, 0, 1, 0.15))       # it means to auto-confirm
-                real, clicked = db.execute, []
-
-                async def execute(stmt, *args, **kwargs):
-                    result = await real(stmt, *args, **kwargs)
-                    if "CROSS JOIN LATERAL" in str(stmt) and "FROM person_centroids" in str(stmt):
-                        clicked.append(True)   # the sweep has its list of faces: now you click
-                        await real(text("UPDATE pg_temp.faces SET status = 'confirmed', person_tag_id = 3, "
-                                        "confirmed_by = 'manual' WHERE id = :id"), {"id": ids["accepted"]})
-                        await real(text("UPDATE pg_temp.faces SET status = 'ignored' WHERE id = :id"),
-                                   {"id": ids["ignored"]})
-                    return result
-
-                db.execute = execute
-                result = await _auto_confirm_sweep(db)
-                db.execute = real
-                after = await state()
-                assert clicked and result["confirmed"] == 1, ("clicked mid-sweep", clicked, result)
-                assert after["accepted"] == ("confirmed", CAROL), f"an accept is not undone: {after['accepted']}"
-                assert after["ignored"] == ("ignored", None), f"an ignore is not undone: {after['ignored']}"
-
-                # ── "Ignored" is matched like a person ──
-                spare = iter(range(10, 40))
-
-                def stranger(s: float, alice: float = 0.0) -> str:
-                    """A unit vector this alike to the ignored stranger and to Alice, unlike anything else."""
-                    v = [alice, 0, 0, 0, 0, 0, 0, s] + [0.0] * 40
-                    v[next(spare)] = math.sqrt(max(0.0, 1 - s * s - alice * alice))
-                    return vec(*v)
-
-                async def set_status(status: str, *names: str) -> None:
-                    await db.execute(text("UPDATE pg_temp.faces SET status = :s WHERE id = ANY(:ids)"),
-                                     {"s": status, "ids": [ids[n] for n in names]})
-
-                await add("stranger", "ignored", None, stranger(1))
-                await add("like", "unconfirmed", None, stranger(ok), photo=900)
-                await add("like_too", "suggested", ALICE, stranger(ok, low), photo=900)   # a name that doesn't pass
-                await add("same", "unconfirmed", None, stranger(0.9))
-                await add("nearer_alice", "unconfirmed", None, stranger(ok, 0.72))
+                # ── likeness alone: suggested, named, left alone; a name that no longer holds comes off ──
+                await add("alice", "confirmed", ALICE, alice)
+                await add("bob", "confirmed", BOB, bob)
+                await add("sure", "unconfirmed", None, like(alice, .75))
+                await add("maybe", "unconfirmed", None, like(alice, .52))
+                await add("hardly", "suggested", ALICE, like(alice, .2))
+                await add("not_bob", "suggested", BOB, like(alice, .55))
                 await _auto_confirm_sweep(db)
                 after = await state()
-                assert after["like"] == after["like_too"] == ("suggested", None), "suggested as Ignored, two in one photo"
-                assert after["same"] == ("ignored", None), "very alike: ignored outright"
-                assert after["nearer_alice"] == ("suggested", ALICE), "nearer a person than the ignored face: them"
-                await _auto_confirm_sweep(db)
-                assert await state() == after, "a second sweep changes nothing"
-                await _auto_confirm_sweep(db, since_dt=datetime.now(timezone.utc))   # no face is newer than this
-                assert await state() == after, "an incremental sweep leaves older suggestions alone"
+                assert after["sure"] == ("confirmed", ALICE) and after["maybe"] == ("suggested", ALICE), after
+                assert after["hardly"] == ("unconfirmed", None), "a saved name that does not hold comes off"
+                assert after["not_bob"] == ("suggested", ALICE), "the likelier person replaces the saved name"
+                saved = (await db.execute(text("SELECT best_match_score, confirmed_by, auto_confirmed_at IS NOT NULL FROM pg_temp.faces WHERE id = :i"), {"i": ids["sure"]})).one()
+                assert saved[0] > .95 and saved[1:] == ("auto", True), saved
+                assert not (await _auto_confirm_sweep(db))["confirmed"] and await state() == after, "a second sweep changes nothing"
 
-                await set_status("unconfirmed", "stranger", "same")
+                # ── the app's own guess does not carry the name further ──
+                await add("like_the_guess", "unconfirmed", None, like((await prints(db, ids["sure"])), .9, someone()))
+                await db.execute(text("UPDATE pg_temp.faces SET embedding_v = CAST(:v AS vector) WHERE id = :i"),
+                                 {"v": vec(like(await prints(db, ids["sure"]), .8, -alice)), "i": ids["like_the_guess"]})
                 await _auto_confirm_sweep(db)
-                assert (await state())["like"] == ("unconfirmed", None), "nothing ignored is like it now"
+                assert (await state())["like_the_guess"][0] != "confirmed", "like only a face the app named: yours to say"
 
-                await add("near_alice_too", "unconfirmed", None, stranger(ok, 0.72))
-                await set_status("ignored", "stranger")
-                await _helpers._suggest_like_ignored(db, [ids["stranger"]])   # what every ignore does
+                # ── confirming counts at once ──
+                other_look = like(alice, .3)
+                await add("new_look", "unconfirmed", None, like(other_look, .75))
+                await _auto_confirm_sweep(db)
+                assert (await state())["new_look"] == ("unconfirmed", None)
+                await add("alice_2", "confirmed", ALICE, other_look, photo=9)
+                works, face_match.Matcher._evidence = face_match.Matcher._evidence, None
+                try:
+                    await face_scores(db)
+                except TypeError:   # a run that fails half way (out of memory, say) is not built on
+                    face_match.Matcher._evidence = works
+                level, _helpers.auto_level = _helpers.auto_level, lambda s: .6   # so that new_look is sure enough
+                await save_matches(db, await face_scores(db), confirm=set())     # after a bulk accept
+                assert (await state())["new_look"] == ("suggested", ALICE), "suggested once she has a face like it"
+                await save_matches(db, await face_scores(db), confirm={BOB})
+                assert (await state())["new_look"] == ("suggested", ALICE)
+                await save_matches(db, await face_scores(db), confirm={ALICE})   # after a one-by-one accept
+                _helpers.auto_level = level
+                assert (await state())["new_look"] == ("confirmed", ALICE)
+
+                # ── one face per photo, twins may repeat, no one before their birth, no one you ruled out ──
+                await add("a1", "unconfirmed", None, like(alice, .8), photo=10)
+                await add("a2", "unconfirmed", None, like(alice, .75), photo=10)
+                await add("beside_alice_2", "unconfirmed", None, like(alice, .8), photo=9)
+                await add("mia", "confirmed", TWINS, mia)
+                await add("t1", "unconfirmed", None, like(mia, .8), photo=11)
+                await add("t2", "unconfirmed", None, like(mia, .8), photo=11)
+                await add("kid", "confirmed", KID, kid, day=500)
+                await add("before", "unconfirmed", None, like(kid, .8), day=100)
+                await add("later", "unconfirmed", None, like(kid, .8), day=600)
+                await add("undated", "unconfirmed", None, like(kid, .8), photo=12)
+                await db.execute(text("UPDATE pg_temp.photos SET taken_at = NULL WHERE id = 12"))
+                await add("said_no", "suggested", BOB, like(bob, .8))
+                await suggestions.not_them(db, face_ids=[ids["said_no"]], person_tag_id=BOB, undo=False)
+                assert waiting == [None] and (await state())["said_no"] == ("unconfirmed", None)
+                await _auto_confirm_sweep(db)
                 after = await state()
-                assert after["like"] == after["like_too"] == after["same"] == ("suggested", None)
-                assert after["near_alice_too"] == ("unconfirmed", None), "nearer Alice: not offered as Ignored"
+                assert after["a1"] == ("confirmed", ALICE) and after["a2"] == ("unconfirmed", None), (after["a1"], after["a2"])
+                assert after["beside_alice_2"] == ("unconfirmed", None), "she is confirmed on another face there"
+                assert after["t1"] == after["t2"] == ("confirmed", TWINS)
+                assert after["before"] == ("unconfirmed", None) and after["later"] == after["undated"] == ("confirmed", KID)
+                assert after["said_no"] == ("unconfirmed", None), "never offered again once you said it isn't them"
+                await suggestions.not_them(db, face_ids=[ids["said_no"]], person_tag_id=BOB, undo=True)
+                await _auto_confirm_sweep(db)
+                assert (await state())["said_no"] == ("confirmed", BOB), "undone"
+                double = like(bob, .6)   # a stranger who looks like Bob
+                extra = [f"double {i}" for i in range(3)] + ["bob_too"]
+                for name in extra:
+                    await add(name, "unconfirmed", None, like(bob, .6) if name == "bob_too" else like(double, .95))
+                for undo, theirs in ((None, extra), (False, ["bob_too"]), (True, extra)):   # not yet said, said of one face, taken back
+                    if undo is not None:
+                        await suggestions.not_them(db, face_ids=[ids["double 0"]], person_tag_id=BOB, undo=undo)
+                    await _auto_confirm_sweep(db)
+                    after = await state()
+                    assert [n for n in extra if after[n] == ("suggested", BOB)] == theirs, (undo, {n: after[n] for n in extra})
+                await db.execute(text("DELETE FROM pg_temp.faces WHERE id = ANY(:i)"), {"i": [ids.pop(n) for n in extra]})
+                await suggestions.not_them(db, face_ids=[ids["said_no"]], person_tag_id=BOB, undo=False)
+                assert (await state())["said_no"] == ("unconfirmed", None), "takes a name off too"
+                assert (await db.execute(text("SELECT file_sync_dirty FROM pg_temp.photos p JOIN pg_temp.faces f ON f.photo_id = p.id WHERE f.id = :i"), {"i": ids["said_no"]})).scalar()
+                await crud.batch_assign_faces(db, face_ids=[str(ids["said_no"])], person_tag_id=BOB, status="confirmed", by_app=False)
+                assert (await state())["said_no"] == ("confirmed", BOB) and waiting[-1] == BOB, "your word now counts"
+                assert (await db.execute(text("SELECT not_person_ids FROM pg_temp.faces WHERE id = :i"), {"i": ids["said_no"]})).scalar() == []
 
-                people = await suggestions_people_list(db)
-                assert people[0] == {"person_id": 0, "person_name": "Ignored", "count": 3, "suggested": 3}, people
-                assert {p["person_name"] for p in people} == {"Ignored", "Alice", "Bob", "Carol"}, "everyone, with faces or not"
-                assert [p["count"] for p in people[1:]] == sorted((p["count"] for p in people[1:]), reverse=True)
-                assert people[-1]["count"] == 0 < people[1]["count"], people
+                # taking a name off anywhere in the app says the same; and only a photo whose file holds a name is written again
+                async def unsaved() -> set:
+                    names = {i: n for n, i in ids.items()}
+                    rows = (await db.execute(text("UPDATE pg_temp.photos p SET file_sync_dirty = false FROM pg_temp.faces f WHERE f.photo_id = p.id AND p.file_sync_dirty RETURNING f.id"))).scalars().all()
+                    return {names[i] for i in rows}
+                await unsaved()
+                await add("taken_off", "confirmed", BOB, like(bob, .8), by="auto")
+                await add("nobody", "unconfirmed", None, someone())
+                await crud.update_face(ids["taken_off"], FaceUpdate(person_tag_id=None, status="unconfirmed"), db)
+                await crud.batch_assign_faces(db, face_ids=[str(ids["nobody"])], person_tag_id=None, status="ignored", by_app=False)
+                assert await unsaved() == {"taken_off"}, "an unnamed face is not in the file"
+                await _auto_confirm_sweep(db)
+                assert (await state())["taken_off"] == ("unconfirmed", None), "or the app would name it Bob again"
+                await crud.batch_assign_faces(db, face_ids=[str(ids["taken_off"])], person_tag_id=BOB, status="confirmed", by_app=True)
+                assert (await db.execute(text("SELECT confirmed_by FROM pg_temp.faces WHERE id = :i"), {"i": ids["taken_off"]})).scalar() == "auto", "undone: the app's name again"
+                assert await unsaved() == {"taken_off"}
+                await crud.batch_assign_faces(db, face_ids=[str(ids["taken_off"])], person_tag_id=None, status="unconfirmed", by_app=False)
+                await _auto_confirm_sweep(db)
+                assert (await state())["taken_off"] == ("confirmed", BOB), "an undone click says nothing about who it is"
+
+                # ── a photo tagged with someone who has no face in it yet ──
+                await add("in_tagged", "unconfirmed", None, like(alice, .42), photo=40)
+                await add("not_tagged", "unconfirmed", None, like(alice, .42), photo=41)
+                await add("in_tagged_too", "unconfirmed", None, someone(), photo=42)
+                await db.execute(text("INSERT INTO pg_temp.photo_tags VALUES (40, 1), (42, 1)"))
+                await _auto_confirm_sweep(db)
+                after = await state()
+                assert after["in_tagged"] == ("suggested", ALICE) and after["not_tagged"] == ("unconfirmed", None), "the photo says she is in it"
+                assert after["in_tagged_too"] == ("unconfirmed", None), "a face nothing like her stays no one"
+
+                # ── "Ignored" ──
+                await add("spurned", "ignored", None, stranger)
+                await add("like_spurned", "unconfirmed", None, like(stranger, .6), photo=20)
+                await add("like_spurned_2", "suggested", ALICE, like(stranger, .6), photo=20)
+                await add("same_as_spurned", "unconfirmed", None, like(stranger, .9))
+                both = like(stranger, .55, alice)   # 0.83 like Alice
+                await add("alice_too", "unconfirmed", None, both)
+                await _auto_confirm_sweep(db)
+                after = await state()
+                assert after["like_spurned"] == after["like_spurned_2"] == ("suggested", None), "suggested as Ignored, two in one photo"
+                assert after["same_as_spurned"] == ("suggested", None), "however alike: ignoring is yours to do (and to undo)"
+                assert after["alice_too"] == ("confirmed", ALICE), "nearer someone you named: hers"
+                await put("spurned", "unconfirmed")
+                await _auto_confirm_sweep(db)
+                assert (await state())["like_spurned"] == ("unconfirmed", None), "nothing ignored is like it now"
+                await put("spurned", "ignored")
+
+                # ── you click while a sweep is between reading and writing ──
+                await add("accepted", "unconfirmed", None, like(alice, .55))
+                await add("dropped", "unconfirmed", None, like(alice, .9))
+                await add("in_her_photo", "unconfirmed", None, like(alice, .9), photo=30)
+                await add("yours", "unconfirmed", None, someone(), photo=30)
+                s = await face_scores(db)
+                await put("accepted", "confirmed", BOB); await put("dropped", "ignored"); await put("yours", "confirmed", ALICE)
+                await save_matches(db, s)
+                after = await state()
+                assert after["accepted"] == ("confirmed", BOB) and after["dropped"] == ("ignored", None), "your clicks stand"
+                assert after["in_her_photo"][0] != "confirmed", "she is on another face of that photo by now"
+
+                # ── who keeps turning up is grouped, most days first ──
+                regular, visitor = someone(), someone()
+                for i in range(4):
+                    await add(f"regular {i}", "unconfirmed", None, like(regular, .8), day=700 + i, album="B")
+                for i in range(5):
+                    await add(f"visitor {i}", "unconfirmed", None, like(visitor, .8), day=800, album="B")
+                scanned = someone()
+                for i in range(6):
+                    await add(f"scanned {i}", "unconfirmed", None, like(scanned, .8), album="B")
+                    await db.execute(text("UPDATE pg_temp.photos SET taken_at = NULL WHERE id = (SELECT photo_id FROM pg_temp.faces WHERE id = :i)"), {"i": ids[f"scanned {i}"]})
+                await _auto_confirm_sweep(db)
+                page = await clusters.list_clusters(db, offset=0, limit=20)
+                assert [(c["days"], c["size"]) for c in page["clusters"]] == [(4, 4), (1, 6), (1, 5)] and page["total"] == 3, "undated photos are one day"
+                assert all(c["suggested_person"] is None for c in page["clusters"])
+
+                # ── the list counts what the grids hold ──
+                await add("unsure", "unconfirmed", None, like(alice, .4), album="B")
+                people = await suggestions.suggestions_people_list(db)
+                assert {p["person_name"] for p in people} == {"Ignored", "Alice", "Bob", "Mia and Max - TWINS", "Kid", "Erin"}, "everyone, with faces or not"
+                assert people[0]["person_id"] == 0 and people[-1]["count"] == 0
                 for p in people:
-                    grid = await person_candidates(db, person_tag_id=p["person_id"], limit=2000, min_score=_helpers.POSSIBLE)
-                    assert (len(grid), sum(g["status"] == "suggested" for g in grid)) == (p["count"], p["suggested"]), (p, grid)
-                grid = await person_candidates(db, person_tag_id=0, limit=500, min_score=0.35)
-                assert grid[0]["face_id"] == str(ids["same"]) and grid[0]["score"] == 0.9, grid
-                assert {g["face_id"] for g in grid} == {str(ids[n]) for n in ("same", "like", "like_too")}
-                theirs = await person_candidates(db, person_tag_id=ALICE, limit=500, min_score=0.0)
-                assert not {g["face_id"] for g in grid} & {g["face_id"] for g in theirs}, "not in a person's grid too"
+                    grid = await suggestions.faces_to_review(db, person_tag_id=p["person_id"], album=None, auto=False, limit=2000)
+                    assert len(grid["tiles"]) == sum(grid["totals"].values()) == p["count"], (p, grid["totals"])
+                hers = await suggestions.faces_to_review(db, person_tag_id=ALICE, album=None, auto=False, limit=2000)
+                assert [f["block"] for f in hers["tiles"]] == sorted((f["block"] for f in hers["tiles"]), reverse=True), "the suggested first"
+                assert next(f for f in hers["tiles"] if f["id"] == str(ids["unsure"]))["block"] == "Less likely"
+                assert str(ids["beside_alice_2"]) not in {f["id"] for f in hers["tiles"]}, "she is confirmed on another face there"
+                spurned = await suggestions.faces_to_review(db, person_tag_id=0, album=None, auto=False, limit=2000)
+                shown = {f["id"] for f in spurned["tiles"]}
+                assert str(ids["like_spurned"]) in shown and str(ids["hardly"]) in shown and str(ids["regular 0"]) not in shown
 
-                # ── one very alike face counts, not only the average ──
-                fresh = iter(range(48, 90))
+                folders = await suggestions.folders_to_review(db)
+                for f in folders:
+                    grid = await suggestions.faces_to_review(db, person_tag_id=None, album=f["album"], auto=False, limit=2000)
+                    assert len(grid["tiles"]) == f["count"], f
+                assert grid["tiles"][-1]["who"] == 0, "the ones like no one go last"
+                everyone = await suggestions.faces_to_review(db, person_tag_id=None, album=None, auto=False, limit=2000)
+                assert len(everyone["tiles"]) == sum(p["suggested"] for p in people if p["person_id"]) == sum(f["suggested"] for f in folders)
+                auto = await suggestions.faces_to_review(db, person_tag_id=None, album=None, auto=True, limit=2000)
+                assert {f["id"] for f in auto["tiles"]} >= {str(ids["sure"]), str(ids["a1"])} and str(ids["alice"]) not in {f["id"] for f in auto["tiles"]}
 
-                def mix(parts: dict) -> str:
-                    """A unit vector with `parts` on their axes, what is left over on an axis nothing else uses."""
-                    v = [0.0] * 90
-                    for axis, value in parts.items():
-                        v[axis] = value
-                    v[next(fresh)] = math.sqrt(max(0.0, 1 - sum(x * x for x in parts.values())))
-                    return vec(*v)
-
-                await db.execute(text("INSERT INTO pg_temp.tags VALUES (4, 'Erin Test', true)"))
-                for n, axis in (("erin_a", 40), ("erin_b", 41), ("erin_auto", 42)):
-                    await add(n, "confirmed", ERIN, mix({axis: 1}))
-                await db.execute(text("UPDATE pg_temp.faces SET confirmed_by = 'auto' WHERE id = :id"), {"id": ids["erin_auto"]})
-                await _rebuild_person_centroids(db, person_ids={ERIN})
-                await add("close", "unconfirmed", None, mix({40: 0.65}))          # under 0.4 like her average
-                await add("very_close", "unconfirmed", None, mix({41: 0.8}))
-                await add("like_auto_one", "unconfirmed", None, mix({42: 0.8}))
-                await _auto_confirm_sweep(db)
-                after = await state()
-                assert after["close"] == ("suggested", ERIN), "offered for being like one of her faces"
-                assert after["very_close"] == ("confirmed", ERIN), "very like a face you named: confirmed"
-                assert after["like_auto_one"] == ("suggested", ERIN), "like only an auto-confirmed face: yours to say"
-                hers = await person_candidates(db, person_tag_id=ERIN, limit=500, min_score=0.4)
-                assert next(g["score"] for g in hers if g["face_id"] == str(ids["close"])) == 0.65, hers
-
-                # ── a face that scored low when you confirmed it teaches like any other ──
-                await add("erin_hard", "confirmed", ERIN, mix({43: 1}))
-                await db.execute(text("UPDATE pg_temp.faces SET best_match_score = 0.2, confirmed_by = 'manual' WHERE id = :id"),
-                                 {"id": ids["erin_hard"]})
-                await add("like_hard", "unconfirmed", None, mix({43: 0.65}))
-                await _auto_confirm_sweep(db)
-                assert (await state())["like_hard"] == ("suggested", ERIN), "offered for being like a hard one"
-
-                # ── and at once, without a sweep ──
-                await add("erin_new", "confirmed", ERIN, mix({44: 1}), photo=950)
-                await add("same_photo", "unconfirmed", None, mix({44: 0.7}), photo=950)
-                await add("like_new", "unconfirmed", None, mix({44: 0.65}))
-                await add("same_new", "unconfirmed", None, mix({44: 0.9}))
-                await add("not_new", "unconfirmed", None, mix({44: 0.55}))
-                await add("bobs_farther", "suggested", BOB, mix({44: 0.65}))
-                await add("bobs_nearer", "suggested", BOB, mix({44: 0.65}))
-                await db.execute(text("UPDATE pg_temp.faces SET best_match_score = CASE id WHEN :a THEN 0.6 ELSE 0.7 END WHERE id IN (:a, :b)"),
-                                 {"a": ids["bobs_farther"], "b": ids["bobs_nearer"]})
-                await _helpers._learn_from(db, ERIN, {ids["erin_new"]: False})   # accepted in bulk
-                after = await state()
-                assert after["like_new"] == after["same_new"] == ("suggested", ERIN), "look-alikes offered, none confirmed for you"
-                assert after["not_new"] == after["same_photo"] == ("unconfirmed", None), "not alike enough; she is in that photo already"
-                assert after["bobs_farther"] == ("suggested", ERIN) and after["bobs_nearer"] == ("suggested", BOB), "the nearer name stays"
-                await _helpers._learn_from(db, ERIN, {ids["erin_new"]: True})    # accepted by itself
-                after = await state()
-                assert after["same_new"] == ("confirmed", ERIN) and after["like_new"] == ("suggested", ERIN), after
-
-                # ── one ignored photo of someone does not swallow the next ──
-                await add("alice_ignored", "ignored", None, mix({0: 0.6, 45: 0.8}))
-                await add("next_alice", "unconfirmed", None, mix({0: 0.75, 45: 0.6}))   # 0.93 like the ignored one
-                await add("maybe", "unconfirmed", None, mix({0: 0.55, 7: 0.8}))         # 0.8 like the stranger
-                await _auto_confirm_sweep(db)
-                after = await state()
-                assert after["next_alice"] == ("confirmed", ALICE), "looks like Alice: hers, not Ignored"
-                assert after["maybe"] == ("suggested", None), "a little like Alice: shown as Ignored, not dropped unseen"
-                await add("next_alice_2", "unconfirmed", None, mix({0: 0.75, 45: 0.6}))
-                await _helpers._suggest_like_ignored(db, [ids["alice_ignored"]])
-                assert (await state())["next_alice_2"] == ("unconfirmed", None), "nor offered as Ignored"
+                # ── learned from enough named faces: a crowd of 60 whose likeness to themselves is poor ──
+                face_match._matcher = face_match.Matcher()
+                await db.execute(text("DELETE FROM pg_temp.faces")); await db.execute(text("DELETE FROM pg_temp.photos"))
+                crowd = [someone() for _ in range(90)]
+                rows = []
+                for n in range(6300):
+                    p = n % 90
+                    how = rng.uniform(.45, .8)
+                    status = "ignored" if p >= 80 else "confirmed" if n % 7 else "unconfirmed"   # 10 are people you ignored...
+                    rows.append({"id": uuid.uuid4(), "photo": n, "status": status if p < 60 or p >= 80 else "unconfirmed",   # ...20 you never named
+                                 "person": 100 + p if status == "confirmed" and p < 60 else None, "v": vec(like(crowd[p], how)), "who": p})
+                await db.execute(text("INSERT INTO pg_temp.tags (id, name, path, is_person) SELECT 100 + n, 'P' || n, text2ltree('P.x' || n), true FROM generate_series(0, 89) n"))
+                await db.execute(text("INSERT INTO pg_temp.photos (id, album_path, taken_at) SELECT n, 'C' || n % 50, CAST('2020-01-01' AS timestamptz) + n * interval '6 hours' FROM generate_series(0, 6299) n"))
+                await db.execute(text("INSERT INTO pg_temp.faces (id, photo_id, status, person_tag_id, embedding_v, w, h, det_score, blur_score, confirmed_by) "
+                                      "VALUES (:id, :photo, CAST(:status AS text), :person, CAST(:v AS vector), 200, 200, 0.9, 200, CASE WHEN CAST(:status AS text) = 'confirmed' THEN 'manual' END)"), rows)
+                s = await face_scores(db)
+                assert face_match._matcher.model is not None
+                truth = {r["id"]: r["who"] for r in rows}
+                known = np.array([truth[i] < 60 for i in s.ids]); right = np.array([100 + truth[i] for i in s.ids]) == s.people[s.best]
+                plain, face_match._matcher.model = face_match._matcher.model, None
+                m = face_match._matcher
+                alone = m._ask(m.open, m.evidence, m._ruled_out(m.open), s.ignored).max(1)
+                m.model = plain
+                found, before = np.mean((s.chance >= .95)[known]), np.mean((alone >= .95)[known])
+                assert found > .9 > before, f"learned finds {found:.0%} of them, likeness alone {before:.0%}"
+                assert np.mean(right[known & (s.chance >= .5)]) > .995 and np.mean(s.chance[~known] >= .5) < .01, "and strangers stay strangers"
         finally:
+            _helpers._resolve_person_min_dates, crud.relearn_soon, crud.auto_write.queue = real
+            suggestions.relearn_soon = real[1]
+            face_match._matcher = face_match.Matcher()
             await outer.rollback()
-    print("ok - the sweep keeps names that pass, learns from new confirms, counts single look-alike faces, never ignores "
-          "a face that looks like someone named, leaves your clicks alone; accepts share a relearn")
+    print("ok - faces are suggested, named when sure, or left alone; confirms count at once; one face per photo; your clicks and "
+          "your 'not them' stand; Ignored works like a person; the list counts what the grids hold; unknown people are grouped")
+
+
+async def prints(db, face) -> np.ndarray:
+    v = (await db.execute(text("SELECT vector_send(embedding_v) FROM pg_temp.faces WHERE id = :i"), {"i": face})).scalar()
+    return face_match.unit([v])[0].astype(float)
+
+
+async def queue() -> None:
+    """Saves that arrive while a match is running share the next one."""
+    from contextlib import asynccontextmanager
+    from fernkam.db import session
+    runs, gate = [], asyncio.Event()
+
+    async def scores(db, learn=False):
+        await gate.wait()
+
+    async def save(db, s, confirm=None):
+        runs.append(confirm)
+
+    @asynccontextmanager
+    async def factory():
+        yield None
+
+    real = _helpers.face_scores, _helpers.save_matches, session.async_session_factory
+    _helpers.face_scores, _helpers.save_matches, session.async_session_factory = scores, save, factory
+    try:
+        _helpers.relearn_soon(ALICE)
+        await asyncio.sleep(0)   # the first run has started
+        for person in (None, BOB, None, ERIN):
+            _helpers.relearn_soon(person)
+        gate.set()
+        await _helpers._matching
+    finally:
+        _helpers.face_scores, _helpers.save_matches, session.async_session_factory = real
+    assert runs == [{ALICE}, {BOB, ERIN}], runs
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    async def both() -> None:
+        await queue()
+        await main()
+    asyncio.run(both())

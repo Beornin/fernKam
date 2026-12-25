@@ -167,7 +167,7 @@ function onKey(e: KeyboardEvent) {
 
 // Pages whose grid follows the thumbnail slider, which sits in the top row for them (the Library
 // page has it in its own toolbar).
-const SLIDER_PAGES = ['/file-shoots', '/people', '/stacks', '/tag-review', '/review', '/discover', '/local-'];
+const SLIDER_PAGES = ['/file-shoots', '/people', '/stacks', '/tag-review', '/wildlife', '/review', '/discover', '/local-'];
 const showSlider = $derived(SLIDER_PAGES.some(p => $page.url.pathname.startsWith(p)));
 </script>
 
@@ -188,7 +188,7 @@ const showSlider = $derived(SLIDER_PAGES.some(p => $page.url.pathname.startsWith
 			<span class="text-[12.5px] truncate">{item.label}</span>
 			{#if n}<span class="ml-auto text-[10px] leading-none px-1.5 py-1 rounded-full bg-zinc-800 text-zinc-300 shrink-0">{n}</span>{/if}
 		{:else}
-			{#if n}<span class="absolute -top-0.5 -right-0.5 min-w-4 h-4 px-1 rounded-full bg-amber-500 text-zinc-950 text-[9px] font-semibold flex items-center justify-center">{n}</span>{/if}
+			{#if n}<span class="absolute -top-0.5 -right-0.5 min-w-4 h-4 px-1 rounded-full bg-amber-500 text-zinc-950 text-[9px] font-semibold flex items-center justify-center">{n.replace(/,(\d)\d\d$/, '.$1k')}</span>{/if}
 			<span class="pointer-events-none absolute left-full ml-2 px-2 py-1 rounded bg-zinc-800 text-zinc-200 text-xs whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity z-50 shadow-lg">{item.label}</span>
 		{/if}
 	</a>

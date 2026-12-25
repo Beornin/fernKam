@@ -13,14 +13,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from fernkam.api.routers import dedup, geocode, semantic, tag_review
-from fernkam.api.routers.faces import _helpers as faces_helpers, suggestions
+from fernkam.api.routers.faces import suggestions
 from fernkam.api.routers.sync import admin, library, metadata, rebuild
 from fernkam.services import stacks
 
 JOBS = [(library, "start_library_scan"), (metadata, "refresh_metadata_from_files"),
         (dedup, "compute_missing_hashes"), (admin, "backfill_thumbnails"),
         (semantic, "embed_photos"), (library, "scan_faces"), (admin, "backfill_crops"),
-        (faces_helpers, "_rebuild_person_centroids"), (suggestions, "auto_confirm_all_faces"),
+        (suggestions, "auto_confirm_all_faces"),
         (tag_review, "train_all"), (geocode, "run_geocoding"),
         (library, "backfill_video_duration"), (stacks, "detect_stacks")]
 

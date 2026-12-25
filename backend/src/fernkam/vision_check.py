@@ -281,7 +281,7 @@ async def photos_to_check(db, tag_id: int, state: str, limit: int, model: str) -
     """Photos of one tab not yet checked by this model: suggestions best first,
     unverified and approved tags most doubtful first."""
     if state == "suggested":
-        src = "tag_suggestions x", "x.tag_id = :t", "x.score DESC"
+        src = "tag_suggestions x", "x.tag_id = :t AND x.source <> 'doubt'", "x.score DESC"
     else:
         done = "NOT NULL" if state == "approved" else "NULL"
         src = "photo_tags x", f"x.tag_id = :t AND x.verified_at IS {done}", "x.model_score ASC NULLS LAST"

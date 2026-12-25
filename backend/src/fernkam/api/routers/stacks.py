@@ -172,11 +172,7 @@ async def sync_stack_tags(stack_id: int, db: DB) -> dict:
             if existing[tid].verified_at is None:
                 existing[tid].verified_at = now
 
-        named_faces = [
-            f for f in m.faces
-            if f.x is not None and (f.person_tag is not None or (f.region_name or "").strip())
-        ]
-        p = build_photo_payload(m, list(tags_by_id.values()), named_faces, names)
+        p = build_photo_payload(m, list(tags_by_id.values()), m.faces, names)
         if p:
             payloads.append(p)
             written.append((m.id, p["SourceFile"]))

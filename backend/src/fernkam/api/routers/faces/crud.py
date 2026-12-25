@@ -5,7 +5,7 @@ from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Body, HTTPException, Query
-from sqlalchemy import select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.orm import selectinload
 
 from fernkam.sql_util import in_ids
@@ -15,7 +15,6 @@ from fernkam.api.schemas import FaceOut, FaceUpdate
 from fernkam.db.models.photos import Face, Photo, Tag
 
 from ._helpers import (
-    IGNORED,
     _already_confirmed_in_photo,
     _make_face_out,
     drop_clashing_suggestions,
@@ -26,32 +25,47 @@ from ._helpers import (
 router = APIRouter()
 
 
+async def _named_photos(db, face_ids: list) -> set[int]:
+    """Photos whose file may hold a name from these faces: an unnamed face isn't in the file, so what you do with it
+    changes nothing there. (Suggested ones count: their names were written too until 0042.)"""
+    return set((await db.execute(select(Face.photo_id).where(
+        in_ids(Face.id, face_ids), or_(Face.person_tag_id.is_not(None), Face.region_name.is_not(None))))).scalars())
+
+
+async def _write_again(db, photo_ids: set[int]) -> None:
+    if photo_ids:
+        await db.execute(update(Photo).where(in_ids(Photo.id, photo_ids)).values(file_sync_dirty=True))
+        await db.commit()
+        auto_write.queue(photo_ids)   # a large review batch is left to DB → Files
+
+
 @router.post("/batch-assign", status_code=204)
 async def batch_assign_faces(
     db: DB,
     face_ids: list[str] = Body(...),
     person_tag_id: Optional[int] = Body(None),
     status: str = Body("confirmed"),
+    by_app: bool = Body(False, description="undo in Recently auto-confirmed: the name was the app's, not yours"),
 ) -> None:
     """Assign (or unassign) multiple faces to a person in one call.
 
     Auto-confirm similar runs in a background task so the request returns immediately.
     """
     uuids = [UUID(fid) for fid in face_ids]
+    photos = await _named_photos(db, uuids)
 
     # Human-initiated endpoint (review UI batch actions) — same provenance rule as
-    # the single-face PATCH above: 'manual' when confirming, cleared otherwise.
-    confirmed_by = "manual" if status == "confirmed" else None
+    # the single-face PATCH below: 'manual' when confirming, cleared otherwise.
+    confirmed_by = ("auto" if by_app else "manual") if status == "confirmed" else None
+    named = dict(person_tag_id=person_tag_id, status=status, confirmed_by=confirmed_by,
+                 not_person_ids=func.array_remove(Face.not_person_ids, person_tag_id))   # your word now is the one that counts
 
     if status == "confirmed" and person_tag_id is not None:
         # TWINS bypass: a twins tag may appear more than once per photo (is_twins).
         tag_name = (await db.execute(select(Tag.name).where(Tag.id == person_tag_id))).scalar_one_or_none()
 
         if is_twins(tag_name):
-            await db.execute(
-                update(Face).where(in_ids(Face.id, uuids))
-                .values(person_tag_id=person_tag_id, status=status, confirmed_by=confirmed_by)
-            )
+            await db.execute(update(Face).where(in_ids(Face.id, uuids)).values(**named))
         else:
             # Duplicate guard: fetch (face_id, photo_id) for all affected faces.
             ph_rows = (await db.execute(
@@ -99,10 +113,7 @@ async def batch_assign_faces(
                     .values(status="ignored", person_tag_id=None, confirmed_by=None)
                 )
             if ok_ids:
-                await db.execute(
-                    update(Face).where(in_ids(Face.id, ok_ids))
-                    .values(person_tag_id=person_tag_id, status=status, confirmed_by=confirmed_by)
-                )
+                await db.execute(update(Face).where(in_ids(Face.id, ok_ids)).values(**named))
     else:
         await db.execute(
             update(Face).where(in_ids(Face.id, uuids))
@@ -110,22 +121,15 @@ async def batch_assign_faces(
         )
     await db.commit()
 
-    if status == "confirmed" and person_tag_id:
-        # Every one of them teaches. After a bulk accept its look-alikes are only suggested, never
-        # confirmed for you: nobody looked at each face, so one wrong one must not spread by itself.
-        relearn_soon(person_tag_id, list(uuids), may_confirm=len(uuids) <= 5)
-    elif status == "ignored":
-        relearn_soon(IGNORED, list(uuids))
+    # Every one of them teaches. After a bulk accept its look-alikes are only suggested, never
+    # confirmed for you: nobody looked at each face, so one wrong one must not spread by itself.
+    relearn_soon(person_tag_id if status == "confirmed" and len(uuids) <= 5 else None)
 
-    photo_ids = [r[0] for r in (await db.execute(
-        select(Face.photo_id).where(Face.id.in_(uuids)).distinct()
-    )).fetchall()]
-    if photo_ids:
-        await db.execute(update(Photo).where(in_ids(Photo.id, photo_ids)).values(file_sync_dirty=True))
-        if status == "confirmed" and person_tag_id:
-            await drop_clashing_suggestions(db, photo_ids)
+    if status == "confirmed" and person_tag_id:
+        photos = await _named_photos(db, uuids) | photos
+        await drop_clashing_suggestions(db, list(photos))
         await db.commit()
-        auto_write.queue(photo_ids)   # a large review batch is left to DB → Files
+    await _write_again(db, photos)
 
 
 @router.delete("/{face_id}", status_code=204)
@@ -134,11 +138,10 @@ async def delete_face(face_id: UUID, db: DB) -> None:
     row = (await db.execute(select(Face).where(Face.id == face_id))).scalar_one_or_none()
     if not row:
         raise HTTPException(404, "Face not found")
-    photo_id = row.photo_id
+    photos = await _named_photos(db, [face_id])
     await db.delete(row)
-    await db.execute(update(Photo).where(Photo.id == photo_id).values(file_sync_dirty=True))
     await db.commit()
-    auto_write.queue([photo_id])
+    await _write_again(db, photos)
 
 
 @router.get("/", response_model=list[FaceOut])
@@ -174,13 +177,19 @@ async def update_face(face_id: UUID, payload: FaceUpdate, db: DB) -> FaceOut:
             raise HTTPException(404)
         if await _already_confirmed_in_photo(db, face.photo_id, updates["person_tag_id"], exclude_face_id=face_id):
             raise HTTPException(409, "Person already confirmed in this photo")
+        updates["not_person_ids"] = func.array_remove(Face.not_person_ids, updates["person_tag_id"])
+    elif updates.get("status") == "unconfirmed" and "person_tag_id" in updates and updates["person_tag_id"] is None:
+        # taking a name off says it isn't them, or the next match would put it right back
+        updates["not_person_ids"] = case((Face.person_tag_id.is_not(None), func.array_append(
+            func.array_remove(Face.not_person_ids, Face.person_tag_id), Face.person_tag_id)), else_=Face.not_person_ids)
 
     # This endpoint is only ever called by a human (the review UI) — automation
-    # writes confirmations directly via _auto_confirm_sweep/_learn_from/
-    # auto_assign_clusters, not through here. Track provenance for the audit queue.
+    # writes confirmations directly (save_matches), not through here. Track
+    # provenance for the audit queue.
     if "status" in updates:
         updates["confirmed_by"] = "manual" if updates["status"] == "confirmed" else None
 
+    photos = await _named_photos(db, [face_id])
     await db.execute(update(Face).where(Face.id == face_id).values(**updates))
     await db.commit()
 
@@ -188,25 +197,19 @@ async def update_face(face_id: UUID, payload: FaceUpdate, db: DB) -> FaceOut:
         await db.execute(
             select(Face)
             .where(Face.id == face_id)
-            .options(
-                selectinload(Face.person_tag),
-                selectinload(Face.photo),
-            )
+            .options(selectinload(Face.person_tag))
         )
     ).scalar_one_or_none()
     if not row:
         raise HTTPException(404)
 
-    await db.execute(update(Photo).where(Photo.id == row.photo_id).values(file_sync_dirty=True))
     if updates.get("status") == "confirmed" and row.person_tag_id:
+        photos.add(row.photo_id)
         await drop_clashing_suggestions(db, [row.photo_id])
-    await db.commit()
-    auto_write.queue([row.photo_id])
+        await db.commit()
+    await _write_again(db, photos)
 
-    if updates.get("status") == "confirmed" and row.person_tag_id:
-        relearn_soon(row.person_tag_id, [face_id])
-    elif updates.get("status") == "ignored":
-        relearn_soon(IGNORED, [face_id])
+    relearn_soon(row.person_tag_id if updates.get("status") == "confirmed" else None)
 
     return _make_face_out(row)
 
@@ -221,11 +224,7 @@ async def batch_delete_faces(
     uuids = [UUID(fid) for fid in face_ids]
     if not uuids:
         return
-    photo_ids = [r[0] for r in (await db.execute(
-        select(Face.photo_id).where(Face.id.in_(uuids)).distinct()
-    )).fetchall()]
+    photos = await _named_photos(db, uuids)
     await db.execute(_delete(Face).where(in_ids(Face.id, uuids)))
-    if photo_ids:
-        await db.execute(update(Photo).where(in_ids(Photo.id, photo_ids)).values(file_sync_dirty=True))
     await db.commit()
-    auto_write.queue(photo_ids)
+    await _write_again(db, photos)

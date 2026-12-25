@@ -172,12 +172,7 @@ async def write_photos(photo_ids: list[int]) -> tuple[int, dict[str, str], int]:
         photo_for_file: dict[str, int] = {}
         for photo in photos:
             tags = [pt.tag for pt in photo.photo_tags if pt.tag]
-            named_faces = [
-                f for f in photo.faces
-                if f.x is not None
-                and (f.person_tag is not None or (f.region_name or "").strip())
-            ]
-            p = build_photo_payload(photo, tags, named_faces, names)
+            p = build_photo_payload(photo, tags, photo.faces, names)
             if p:
                 payloads.append(p)
                 photo_for_file[p["SourceFile"]] = photo.id

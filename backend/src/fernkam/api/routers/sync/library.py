@@ -27,7 +27,7 @@ class ScanFacesRequest(BaseModel):
 
     - album_path: limit to photos under this album path (NULL = entire library).
     - limit: max number of photos to process this run; 0 means all.
-    - redo: scanned ones too (faces already found are kept; see _detect_and_suggest).
+    - redo: scanned ones too (faces already found are kept; see detect_new_faces).
     """
     album_path: Optional[str] = None
     limit: int = 0
@@ -87,7 +87,7 @@ async def start_library_scan(custom_path: Optional[str] = None, label: Optional[
         import traceback as tb
         import time as _time
         from fernkam.db.session import async_session_factory
-        from fernkam.api.routers.photos import _detect_and_suggest
+        from fernkam.api.routers.photos import detect_new_faces
         from fernkam.api.routers.faces import _auto_confirm_sweep
         from fernkam.importers.filesystem import ScanCancelled
 
@@ -103,7 +103,7 @@ async def start_library_scan(custom_path: Optional[str] = None, label: Optional[
                     async with indexing.gate:   # Maintenance › Indexing threads
                         async with async_session_factory() as det_db:
                             try:
-                                faces, _ = await _detect_and_suggest(photo_id, det_db)
+                                faces = await detect_new_faces(photo_id, det_db)
                                 return len(faces)
                             except Exception as fe:
                                 logger.warning("[SCAN] Face error %d: %s", photo_id, fe)
@@ -211,6 +211,14 @@ async def start_library_scan(custom_path: Optional[str] = None, label: Optional[
                         await embed_index.refresh_photos(bg_db, refresh_ids)
                     except Exception as ee:
                         logger.warning("[SCAN] Tag Review model update failed: %s", ee)
+                # Which species the photos without one show (nothing to do if no photo or tag changed)
+                try:
+                    from fernkam import species_match
+                    await task_manager.update_task(task_id, message="Guessing species…")
+                    await species_match.refresh(bg_db)
+                except Exception as ee:
+                    logger.warning("[SCAN] guessing species failed: %s", ee)
+                    await bg_db.rollback()
 
                 # ── Phase 6: place names for photos with GPS and none yet ────
                 # Offline and quick (a few thousand a second), so every scan
@@ -376,7 +384,7 @@ async def scan_faces(db: DB, request: ScanFacesRequest) -> dict:
 
     async def run_face_scan():
         from fernkam.db.session import async_session_factory
-        from fernkam.api.routers.photos import _detect_and_suggest
+        from fernkam.api.routers.photos import detect_new_faces
         from fernkam.api.routers.faces import _auto_confirm_sweep
         import time as _time
 
@@ -389,7 +397,7 @@ async def scan_faces(db: DB, request: ScanFacesRequest) -> dict:
                     nonlocal face_count
                     async with async_session_factory() as det_db:
                         try:
-                            faces, _ = await _detect_and_suggest(pid, det_db)
+                            faces = await detect_new_faces(pid, det_db)
                             face_count += len(faces)
                         except Exception as fe:
                             print(f"[SCAN-FACES] Photo {pid} error: {fe}", flush=True)
@@ -412,7 +420,7 @@ async def scan_faces(db: DB, request: ScanFacesRequest) -> dict:
 
                 confirmed_n = 0
                 try:
-                    if face_count:   # the sweep goes over every face in the library: minutes, for nothing new
+                    if face_count:
                         await task_manager.update_task(task_id, message="Auto-confirming faces…")
                         sweep_result = await _auto_confirm_sweep(bg_db)
                         confirmed_n = sweep_result.get("confirmed", 0)

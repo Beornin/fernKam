@@ -137,8 +137,6 @@
 	let archivingLowQuality = $state(false);
 	let archiveLowQualityResult = $state<string | null>(null);
 
-	let incrementalSweeping = $state(false);
-	let incrementalSweepResult = $state<string | null>(null);
 
 	async function loadStatus() {
 		loadingStatus = true;
@@ -264,8 +262,8 @@
 		{ key: 'vectors', label: 'Search vectors', help: '' },
 		{ key: 'faces', label: 'Faces', help: 'Finds faces in photos not scanned yet, matches them to people and confirms the sure ones. Tick the box below to scan every photo again: faces already found keep their names, and a face you deleted can come back. Skips RAW files and the prep folders (AA_RAW, AB_TO_SORT, AC_SORTED unless changed in .env).' },
 		{ key: 'crops', label: 'Face crops', help: "Re-cuts each face's small picture from the original file." },
-		{ key: 'matching', label: 'Face matching', whole: true, help: "Recomputes each person's face model from their confirmed faces, then confirms, suggests or ignores unconfirmed faces by similarity. Always the whole library." },
-		{ key: 'tags', label: 'Tag models', whole: true, help: 'Relearns every tag with enough approved photos from your Tag Review decisions and refreshes its suggestions. Also updates species status from GBIF (internet) and Camera tags. Always the whole library.' },
+		{ key: 'matching', label: 'Face matching', whole: true, help: "Learns again from every face you named, then names the faces it is sure of, suggests names for the rest and groups the strangers. Always the whole library." },
+		{ key: 'tags', label: 'Tag models', whole: true, help: 'Learns the species together, then every other tag with enough approved photos, from what you approved and rejected, and refreshes the suggestions. Also updates species status from GBIF (internet) and Camera tags. Always the whole library.' },
 		{ key: 'places', label: 'Place names', help: "Looks up country, state, county and city again from each photo's GPS. Offline." },
 		{ key: 'durations', label: 'Video lengths', help: "Reads each video's length again with ffprobe." },
 		{ key: 'stacks', label: 'Stacks', help: 'Regroups each RAW in a RAW/ subfolder with the JPG, TIFF and edited versions in the folder above whose names start the same.' },
@@ -829,43 +827,6 @@
 			{#if archiveLowQualityResult}
 				<div class="mt-3 text-xs {archiveLowQualityResult.startsWith('Failed') ? 'text-red-400' : 'text-emerald-400'}">
 					{archiveLowQualityResult}
-				</div>
-			{/if}
-		</div>
-
-		<!-- Incremental Face Sweep -->
-		<div class="bg-zinc-900 border border-zinc-800 rounded-xl p-6">
-			<div class="flex items-center gap-3 mb-4">
-				<div class="p-2 bg-violet-500/10 rounded-lg">
-					<Database size={20} class="text-violet-400" />
-				</div>
-				<h2 class="text-lg font-semibold text-zinc-100">Incremental Face Sweep</h2>
-			</div>
-			<p class="text-sm text-zinc-400 mb-4">
-				Runs the auto-confirm sweep only over faces added since the last completed sweep — much faster than a full pass after routine imports.
-			</p>
-			<button
-				onclick={async () => {
-					incrementalSweeping = true; incrementalSweepResult = null;
-					try {
-						const { api } = await import('$lib/api');
-						const r = await api.faces.autoConfirmIncremental();
-						incrementalSweepResult = r.since ? `Started since ${new Date(r.since).toLocaleString()}` : 'Started (full sweep — no prior run)';
-					} catch(e: any) { incrementalSweepResult = 'Failed: ' + (e.message ?? e); }
-					finally { incrementalSweeping = false; }
-				}}
-				disabled={incrementalSweeping}
-				class="w-full px-4 py-2 rounded-lg bg-violet-700 text-white font-medium hover:bg-violet-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
-			>
-				{#if incrementalSweeping}
-					<Loader2 size={16} class="animate-spin" /> Starting…
-				{:else}
-					<RefreshCw size={16} /> Incremental Sweep
-				{/if}
-			</button>
-			{#if incrementalSweepResult}
-				<div class="mt-3 text-xs {incrementalSweepResult.startsWith('Failed') ? 'text-red-400' : 'text-violet-400'}">
-					{incrementalSweepResult}
 				</div>
 			{/if}
 		</div>

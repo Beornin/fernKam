@@ -39,7 +39,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
-from fernkam.api.routers import albums, backup, cull, debug, dedup, faces, geocode, logs as logs_router, media, outside_changes, people, photos, semantic, stacks, summary, sync, tag_review, tags, workflows
+from fernkam.api.routers import albums, backup, cull, debug, dedup, faces, geocode, logs as logs_router, media, outside_changes, people, photos, semantic, stacks, summary, sync, tag_review, tags, wildlife, workflows
 from fernkam.db.session import get_async_engine
 from fernkam.task_manager import TaskConflict
 
@@ -154,19 +154,6 @@ async def lifespan(app: FastAPI):
         await indexing.load()
     except Exception as _e:
         print(f"[indexing] could not load the thread count: {_e}", flush=True)
-
-    # Ensure person_centroids table + det_score column exist; drop TWINS-blocking index
-    try:
-        from fernkam.db.person_centroids_setup import (
-            ensure_person_centroids,
-            ensure_det_score_column,
-            drop_single_confirmed_per_photo_constraint,
-        )
-        await ensure_person_centroids(get_async_engine())
-        await ensure_det_score_column(get_async_engine())
-        await drop_single_confirmed_per_photo_constraint(get_async_engine())
-    except Exception as _e:
-        print(f"[person_centroids] setup failed: {_e}", flush=True)
 
     # Ensure face_clusters table exists (cluster-review feature)
     try:
@@ -408,6 +395,7 @@ app.include_router(semantic.router, prefix="/api/semantic", tags=["semantic"])
 app.include_router(debug.router, prefix="/api/debug", tags=["debug"])
 app.include_router(outside_changes.router, prefix="/api/outside-changes", tags=["outside-changes"])
 app.include_router(tag_review.router, prefix="/api/tag-review", tags=["tag-review"])
+app.include_router(wildlife.router, prefix="/api/wildlife", tags=["wildlife"])
 app.include_router(cull.router, prefix="/api/cull", tags=["cull"])
 app.include_router(summary.router, prefix="/api/summary", tags=["summary"])
 
