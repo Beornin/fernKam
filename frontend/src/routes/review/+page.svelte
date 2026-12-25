@@ -136,7 +136,8 @@
 	// ---------------------------------------------------------------------
 	// Person sidebar
 	// ---------------------------------------------------------------------
-	interface SidebarPerson { person_id: number; person_name: string; count: number }
+	// Everyone. `count`: the faces that could be them (all in their grid); `suggested`: those with their name saved.
+	interface SidebarPerson { person_id: number; person_name: string; count: number; suggested: number }
 	let sidebarPeople = $state<SidebarPerson[]>([]);
 	let selectedPersonId = $state<number | 'unknown' | 'auto' | null>(null);
 	let sidebarSearch = $state('');
@@ -148,7 +149,7 @@
 
 	async function loadSidebar() {
 		try { sidebarPeople = await api.faces.suggestionsPeople(); }
-		catch { sidebarPeople = []; }
+		catch (e) { notify(`Could not load the people list: ${e}`); }
 	}
 
 	function selectPerson(id: number | 'unknown' | 'auto') {
@@ -233,16 +234,20 @@
 		candidates.filter(c => c.score >= threshold && !excludedFaceIds.has(c.face_id))
 	);
 
-	// The server lists the faces suggested for this person first (the number beside their name), then the
-	// other look-alikes. The grid holds 500 at most, so that number can be larger than what is shown.
+	// The server lists the faces suggested for this person first, then the other look-alikes. The number beside
+	// their name counts them all; the grid holds GRID at most, so the headings say "of" when there are more.
+	const GRID = 500;
+	let listed = $derived(sidebarPeople.find(p => p.person_id === selectedPersonId));
 	let suggestedShown = $derived(candidates.filter(c => c.status === 'suggested').length);
-	let suggestedTotal = $derived(sidebarPeople.find(p => p.person_id === selectedPersonId)?.count ?? 0);
+	const ofTotal = (shown: number, total: number) =>
+		(listed?.count ?? 0) > GRID && total > shown ? `${shown} of ${total.toLocaleString()}` : `${shown}`;
 
 	// After a save: the number beside the name, the menu's count and the % on each tile follow
-	async function afterSave() {
+	function afterSave() {
 		refreshWaiting(true);
-		rescore();   // not awaited: the next click needn't wait while it learns
-		await loadSidebar();
+		if (listed && listed.count <= GRID) listed.count = candidates.length + skipped.size;   // now, not once it has learned
+		if (typeof selectedPersonId === 'number') rescore();   // not awaited: the next click needn't wait while it learns
+		else loadSidebar();
 	}
 
 	// Each % is against the faces you have confirmed, so ask again (the server answers once it has
@@ -254,7 +259,7 @@
 		const emptied = !candidates.length;
 		if (emptied) loadingCandidates = true;
 		try {
-			const fresh = (await api.faces.candidates({ person_tag_id: person, limit: 500, min_score: 0.35 }))
+			const fresh = (await api.faces.candidates({ person_tag_id: person, limit: GRID }))
 				.filter(c => !skipped.has(c.face_id));
 			if (ask !== rescoring || selectedPersonId !== person) return;
 			const now = new Map(fresh.map(c => [c.face_id, c]));
@@ -262,7 +267,7 @@
 			const shown = new Set(kept.map(c => c.face_id));
 			const all = [...kept, ...fresh.filter(c => !shown.has(c.face_id))];
 			candidates = [...all.filter(c => c.status === 'suggested'), ...all.filter(c => c.status !== 'suggested')];
-			if (person === IGNORED) loadSidebar();   // learning what you ignored may have suggested more
+			loadSidebar();   // what it learned can change anyone's number
 		} catch (e) {
 			notify(`Could not refresh the matches: ${e}`);
 		} finally {
@@ -276,7 +281,7 @@
 		skipped = new Set();
 		loadingCandidates = true;
 		try {
-			candidates = await api.faces.candidates({ person_tag_id: selectedPersonId, limit: 500, min_score: 0.35 });
+			candidates = await api.faces.candidates({ person_tag_id: selectedPersonId, limit: GRID });
 			picked = new Set();
 			focusedIndex = 0;
 		} catch (e) {
@@ -342,7 +347,7 @@
 		const twins = selectedPersonId === IGNORED || /\btwins\b/i.test(selectedName);
 		candidates = candidates.filter(c => c.face_id !== faceId && (twins || c.photo_id !== photoId));
 		unassignedCount = Math.max(0, unassignedCount - 1);
-		await afterSave();
+		afterSave();
 	}
 
 	function dropFaces(ids: string[]) {
@@ -367,7 +372,7 @@
 		const res = await api.faces.batchAssign({ face_ids: ids, person_tag_id: null, status: 'ignored' });
 		if (!res.ok) return notify(`Could not ignore: ${res.status} ${res.statusText}`);
 		reviewed(ids);
-		await afterSave();
+		afterSave();
 	}
 
 	async function deleteFaces(ids: string[]) {
@@ -375,7 +380,7 @@
 		try {
 			await api.faces.batchDelete(ids);
 			reviewed(ids);
-			await afterSave();
+			afterSave();
 		} catch (e) {
 			notify(`Could not delete: ${e}`);
 		}
@@ -397,7 +402,7 @@
 			// confirmed for this grid's person: the other faces in those photos are no longer offered
 			if (own) candidates = candidates.filter(c => !photos.has(c.photo_id));
 			picked = new Set();
-			await afterSave();
+			afterSave();
 		} catch (e) {
 			// Previously swallowed: the spinner stopped and nothing said why.
 			notify(`Could not confirm: ${e}`);
@@ -804,19 +809,20 @@
 					{#if autoConfirmedTotal > 0}<span class="text-xs text-zinc-500">{autoConfirmedTotal}</span>{/if}
 				</button>
 				<div class="border-t border-zinc-800 my-1"></div>
-				{#if filteredSidebarPeople.length === 0}
-					<p class="text-xs text-zinc-600 px-3 py-3">No candidate faces found</p>
+				{#if sidebarPeople.length && !filteredSidebarPeople.length}
+					<p class="text-xs text-zinc-500 px-3 py-3">No one by that name</p>
 				{:else}
 					{#each filteredSidebarPeople as p (p.person_id)}
 						<button
 							onclick={() => selectPerson(p.person_id)}
-							class="w-full text-left flex items-center gap-2 px-3 py-1.5 transition-colors {selectedPersonId === p.person_id ? 'bg-emerald-600/20 text-emerald-300' : 'text-zinc-300 hover:bg-zinc-800'}"
+							title={p.person_id === IGNORED ? 'Faces like the ones you ignored' : `${p.suggested} suggested, ${p.count - p.suggested} weaker look-alikes (35% or more)`}
+							class="w-full text-left flex items-center gap-2 px-3 py-1.5 transition-colors {selectedPersonId === p.person_id ? 'bg-emerald-600/20 text-emerald-300' : p.count ? 'text-zinc-300 hover:bg-zinc-800' : 'text-zinc-500 hover:bg-zinc-800'}"
 						>
 							<div class="w-5 h-5 rounded-full bg-zinc-700 flex items-center justify-center text-zinc-400 shrink-0">
 								{#if p.person_id === IGNORED}<EyeOff size={10} />{:else}<User size={10} />{/if}
 							</div>
 							<span class="flex-1 text-sm truncate">{p.person_name}</span>
-							<span class="text-xs text-zinc-500">{p.count}</span>
+							<span class="text-xs text-zinc-500">{p.count.toLocaleString()}</span>
 						</button>
 					{/each}
 				{/if}
@@ -1016,7 +1022,7 @@
 						<div class="flex items-center rounded-lg bg-zinc-800 p-0.5 text-xs">
 							<button onclick={() => selectPersonTab('candidates')}
 								class="px-2.5 py-1 rounded-md transition-colors {personTab === 'candidates' ? 'bg-emerald-600 text-white' : 'text-zinc-400 hover:text-zinc-200'}">
-								Candidates {candidates.length}
+								Candidates {ofTotal(candidates.length, listed?.count ?? 0)}
 							</button>
 							<button onclick={() => selectPersonTab('confirmed')}
 								class="px-2.5 py-1 rounded-md transition-colors {personTab === 'confirmed' ? 'bg-emerald-600 text-white' : 'text-zinc-400 hover:text-zinc-200'}">
@@ -1054,7 +1060,7 @@
 						{:else if candidates.length === 0}
 							<div class="flex flex-col items-center justify-center h-48 gap-2 text-zinc-600">
 								<Check size={32} />
-								<p class="text-sm">{selectedPersonId === IGNORED ? 'Nothing left that looks like an ignored face' : 'No candidate faces for this person'}</p>
+								<p class="text-sm">{selectedPersonId === IGNORED ? 'Nothing left that looks like an ignored face' : 'No unreviewed face looks like them yet'}</p>
 							</div>
 						{:else}
 							<div class="grid gap-3 select-none" style="grid-template-columns: repeat(auto-fill, minmax({tileSize}px, 1fr))"
@@ -1064,12 +1070,12 @@
 									{@const chosen = picked.has(c.face_id)}
 									{#if i === 0 && suggestedShown}
 										<p class="col-span-full text-xs font-semibold text-zinc-300">
-											Suggested · {suggestedShown}{suggestedTotal > suggestedShown ? ` of ${suggestedTotal}` : ''}
+											Suggested · {ofTotal(suggestedShown, listed?.suggested ?? 0)}
 										</p>
 									{/if}
 									{#if i === suggestedShown}
 										<p class="col-span-full text-xs font-semibold text-zinc-400 {i ? 'mt-3' : ''}">
-											Other look-alikes, not suggested · {candidates.length - suggestedShown}
+											Weaker look-alikes, not suggested · {ofTotal(candidates.length - suggestedShown, (listed?.count ?? 0) - (listed?.suggested ?? 0))}
 										</p>
 									{/if}
 									<div

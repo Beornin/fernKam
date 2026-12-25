@@ -9,6 +9,9 @@
   (very alike: ignored outright), several to a photo, and ignoring a face suggests its look-alikes
 - a face that looks like someone you named is never ignored for you, even if an ignored copy is closer
 - one very alike face of someone counts, not only their average; auto-confirmed faces alone never confirm
+- every face you confirm teaches, whatever it had scored: at once its look-alikes are suggested, and the very
+  alike ones confirmed (not from a bulk accept)
+- Face Review lists everyone, and the number beside a name is what that person's grid holds
 
 Runs against the configured database on session-private TEMP tables that shadow `faces`, `tags` and
 `person_centroids`, inside a transaction that is always rolled back (commits only release a savepoint),
@@ -50,7 +53,7 @@ def like(alice: float, bob: float = 0.0) -> str:
 async def queue() -> None:
     runs, gate = [], asyncio.Event()
 
-    async def fake(person, seeds, *, propagate=True):
+    async def fake(person, seeds):
         await gate.wait()
         runs.append(sorted(seeds))
 
@@ -192,8 +195,14 @@ async def main() -> None:
                 assert after["like"] == after["like_too"] == after["same"] == ("suggested", None)
                 assert after["near_alice_too"] == ("unconfirmed", None), "nearer Alice: not offered as Ignored"
 
-                people = await suggestions_people_list(db, min_score=0.45)
-                assert people[0] == {"person_id": 0, "person_name": "Ignored", "count": 3}, people
+                people = await suggestions_people_list(db)
+                assert people[0] == {"person_id": 0, "person_name": "Ignored", "count": 3, "suggested": 3}, people
+                assert {p["person_name"] for p in people} == {"Ignored", "Alice", "Bob", "Carol"}, "everyone, with faces or not"
+                assert [p["count"] for p in people[1:]] == sorted((p["count"] for p in people[1:]), reverse=True)
+                assert people[-1]["count"] == 0 < people[1]["count"], people
+                for p in people:
+                    grid = await person_candidates(db, person_tag_id=p["person_id"], limit=2000, min_score=_helpers.POSSIBLE)
+                    assert (len(grid), sum(g["status"] == "suggested" for g in grid)) == (p["count"], p["suggested"]), (p, grid)
                 grid = await person_candidates(db, person_tag_id=0, limit=500, min_score=0.35)
                 assert grid[0]["face_id"] == str(ids["same"]) and grid[0]["score"] == 0.9, grid
                 assert {g["face_id"] for g in grid} == {str(ids[n]) for n in ("same", "like", "like_too")}
@@ -201,11 +210,11 @@ async def main() -> None:
                 assert not {g["face_id"] for g in grid} & {g["face_id"] for g in theirs}, "not in a person's grid too"
 
                 # ── one very alike face counts, not only the average ──
-                fresh = iter(range(48, 60))
+                fresh = iter(range(48, 90))
 
                 def mix(parts: dict) -> str:
                     """A unit vector with `parts` on their axes, what is left over on an axis nothing else uses."""
-                    v = [0.0] * 60
+                    v = [0.0] * 90
                     for axis, value in parts.items():
                         v[axis] = value
                     v[next(fresh)] = math.sqrt(max(0.0, 1 - sum(x * x for x in parts.values())))
@@ -227,15 +236,42 @@ async def main() -> None:
                 hers = await person_candidates(db, person_tag_id=ERIN, limit=500, min_score=0.4)
                 assert next(g["score"] for g in hers if g["face_id"] == str(ids["close"])) == 0.65, hers
 
+                # ── a face that scored low when you confirmed it teaches like any other ──
+                await add("erin_hard", "confirmed", ERIN, mix({43: 1}))
+                await db.execute(text("UPDATE pg_temp.faces SET best_match_score = 0.2, confirmed_by = 'manual' WHERE id = :id"),
+                                 {"id": ids["erin_hard"]})
+                await add("like_hard", "unconfirmed", None, mix({43: 0.65}))
+                await _auto_confirm_sweep(db)
+                assert (await state())["like_hard"] == ("suggested", ERIN), "offered for being like a hard one"
+
+                # ── and at once, without a sweep ──
+                await add("erin_new", "confirmed", ERIN, mix({44: 1}), photo=950)
+                await add("same_photo", "unconfirmed", None, mix({44: 0.7}), photo=950)
+                await add("like_new", "unconfirmed", None, mix({44: 0.65}))
+                await add("same_new", "unconfirmed", None, mix({44: 0.9}))
+                await add("not_new", "unconfirmed", None, mix({44: 0.55}))
+                await add("bobs_farther", "suggested", BOB, mix({44: 0.65}))
+                await add("bobs_nearer", "suggested", BOB, mix({44: 0.65}))
+                await db.execute(text("UPDATE pg_temp.faces SET best_match_score = CASE id WHEN :a THEN 0.6 ELSE 0.7 END WHERE id IN (:a, :b)"),
+                                 {"a": ids["bobs_farther"], "b": ids["bobs_nearer"]})
+                await _helpers._learn_from(db, ERIN, {ids["erin_new"]: False})   # accepted in bulk
+                after = await state()
+                assert after["like_new"] == after["same_new"] == ("suggested", ERIN), "look-alikes offered, none confirmed for you"
+                assert after["not_new"] == after["same_photo"] == ("unconfirmed", None), "not alike enough; she is in that photo already"
+                assert after["bobs_farther"] == ("suggested", ERIN) and after["bobs_nearer"] == ("suggested", BOB), "the nearer name stays"
+                await _helpers._learn_from(db, ERIN, {ids["erin_new"]: True})    # accepted by itself
+                after = await state()
+                assert after["same_new"] == ("confirmed", ERIN) and after["like_new"] == ("suggested", ERIN), after
+
                 # ── one ignored photo of someone does not swallow the next ──
-                await add("alice_ignored", "ignored", None, mix({0: 0.6, 43: 0.8}))
-                await add("next_alice", "unconfirmed", None, mix({0: 0.75, 43: 0.6}))   # 0.93 like the ignored one
+                await add("alice_ignored", "ignored", None, mix({0: 0.6, 45: 0.8}))
+                await add("next_alice", "unconfirmed", None, mix({0: 0.75, 45: 0.6}))   # 0.93 like the ignored one
                 await add("maybe", "unconfirmed", None, mix({0: 0.55, 7: 0.8}))         # 0.8 like the stranger
                 await _auto_confirm_sweep(db)
                 after = await state()
                 assert after["next_alice"] == ("confirmed", ALICE), "looks like Alice: hers, not Ignored"
                 assert after["maybe"] == ("suggested", None), "a little like Alice: shown as Ignored, not dropped unseen"
-                await add("next_alice_2", "unconfirmed", None, mix({0: 0.75, 43: 0.6}))
+                await add("next_alice_2", "unconfirmed", None, mix({0: 0.75, 45: 0.6}))
                 await _helpers._suggest_like_ignored(db, [ids["alice_ignored"]])
                 assert (await state())["next_alice_2"] == ("unconfirmed", None), "nor offered as Ignored"
         finally:

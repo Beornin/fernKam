@@ -9,10 +9,9 @@ from sqlalchemy.orm import selectinload
 
 from fernkam.background import spawn
 from fernkam.api.deps import DB
-from fernkam.db.models.photos import Face, Photo, Tag
+from fernkam.db.models.photos import Face, Tag
 
 from ._helpers import (
-    is_twins,
     FACE_SENSITIVITY_KEY,
     _auto_confirm_sweep,
     _make_face_out,
@@ -20,8 +19,10 @@ from ._helpers import (
     _resolve_person_min_dates,
     _resolve_sensitivity,
     _sensitivity_to_thresholds,
+    possible_faces,
     relearned,
     IGNORED,
+    POSSIBLE,
 )
 
 router = APIRouter()
@@ -104,43 +105,23 @@ async def ignored_count(db: DB) -> dict:
 
 
 @router.get("/suggestions/people")
-async def suggestions_people_list(db: DB, min_score: float = Query(0.45, ge=0, le=1)) -> list[dict]:
-    """People with >=1 candidate face already promoted to 'suggested' by the sweep.
-
-    This used to run a live bulk k-NN pass (the same LATERAL pattern as the
-    auto-confirm sweep) against the full unconfirmed+suggested pool on every
-    page load, so a person would show up here even before the sweep had
-    promoted any of their faces — but at ~78k candidate faces that was
-    ~47 million 512-dim distance computations per request (measured 90+
-    seconds). The sweep already runs automatically after every scan and
-    persists exactly this data via `status='suggested'`, so read that
-    instead of recomputing it live. Freshness now follows the sweep
-    schedule rather than the page load — trigger "Auto Sweep" for an
-    immediate refresh.
-    """
+async def suggestions_people_list(db: DB) -> list[dict]:
+    """Everyone, those with the most to review first: `count` faces could be them (all of them in their
+    grid), `suggested` of those with their name already saved. People with none are listed too, so whoever
+    is missing photos shows. "Ignored" goes first, like a person."""
     from sqlalchemy import func
 
-    rows = (
-        await db.execute(
-            select(Face.person_tag_id, func.count(Face.id))
-            .where(Face.status == "suggested")
-            .where(Face.person_tag_id.is_not(None))
-            .where(Face.best_match_score >= min_score)
-            .group_by(Face.person_tag_id)
-        )
-    ).fetchall()
-    counts: dict = {int(r[0]): int(r[1]) for r in rows}
-    tag_rows = (await db.execute(select(Tag.id, Tag.name).where(Tag.id.in_(counts.keys())))).fetchall()
-    names = {r.id: r.name for r in tag_rows}
+    possible = await possible_faces(db)
+    names = (await db.execute(select(Tag.id, Tag.name).where(Tag.is_person | Tag.id.in_(possible)))).all()
     people = sorted(
-        [{"person_id": pid, "person_name": names.get(pid, "?"), "count": cnt} for pid, cnt in counts.items()],
-        key=lambda x: -x["count"],
-    )
+        ({"person_id": i, "person_name": n, "count": len(possible.get(i, ())),
+          "suggested": sum(status == "suggested" for _, _, status, _ in possible.get(i, ()))} for i, n in names),
+        key=lambda p: (-p["count"], p["person_name"].lower()))
     ignored = (await db.execute(
         select(func.count(Face.id)).where(Face.status == "suggested", Face.person_tag_id.is_(None))
     )).scalar_one()
-    if ignored:   # faces like the ones you ignored: listed like a person
-        people.insert(0, {"person_id": IGNORED, "person_name": "Ignored", "count": ignored})
+    if ignored:
+        people.insert(0, {"person_id": IGNORED, "person_name": "Ignored", "count": ignored, "suggested": ignored})
     return people
 
 
@@ -149,106 +130,21 @@ async def person_candidates(
     db: DB,
     person_tag_id: int = Query(...),
     limit: int = Query(300, le=2000),
-    min_score: float = Query(0.4, ge=0, le=1),
+    min_score: float = Query(POSSIBLE, ge=0, le=1),
 ) -> list[dict]:
-    """Live k-NN candidate search for one person across the full unconfirmed+suggested
-    pool — not limited to faces the nightly sweep already promoted to 'suggested'.
-    Powers the person-centric Face Review grid (pick a person, see every plausible
-    match in one shot): first every face saved as suggested for them (the number beside their
-    name in Face Review), then the other look-alikes. A face saved under another name is left to that
-    person's grid, so the grid and the photo viewer never name different people. A face in a
-    photo where that person is already confirmed is left out too (a twins tag may repeat):
-    one person, one face per photo. Faces just confirmed are learned from first, so the scores count them.
-    """
+    """One person's grid in Face Review: every unreviewed face that could be them (possible_faces). Faces just
+    confirmed are learned from first, so the scores count them."""
     from sqlalchemy import text as _sql
 
     await relearned(person_tag_id)
     if person_tag_id == IGNORED:   # no one likeness to score against: the saved suggestions are the grid
-        rows = (await db.execute(_sql(
-            "SELECT id, photo_id, status, best_match_score FROM faces "
+        faces = (await db.execute(_sql(
+            "SELECT id, photo_id, status, coalesce(best_match_score, 0) FROM faces "
             "WHERE status = 'suggested' AND person_tag_id IS NULL "
-            "ORDER BY best_match_score DESC NULLS LAST, id LIMIT :limit"), {"limit": limit})).fetchall()
-        return [{"face_id": str(f), "photo_id": p, "status": s, "score": round(float(c or 0), 2)} for f, p, s, c in rows]
-    centroid_count = (await db.execute(_sql(
-        "SELECT count(*) FROM person_centroids WHERE person_tag_id = :ptid AND embedding_v IS NOT NULL"
-    ), {"ptid": person_tag_id})).scalar_one()
-
-    tag_name = (await db.execute(select(Tag.name).where(Tag.id == person_tag_id))).scalar_one_or_none()
-    skip = ("AND coalesce(person_tag_id, :ptid) = :ptid "   # not saved as someone else
-            "AND (status <> 'suggested' OR person_tag_id IS NOT NULL) ")   # nor as Ignored
-    if not is_twins(tag_name):   # e.g. the other copies of a face in a collage
-        skip += ("AND NOT EXISTS (SELECT 1 FROM faces cf WHERE cf.photo_id = faces.photo_id "
-                 "AND cf.status = 'confirmed' AND cf.person_tag_id = :ptid)")
-
-    params = {"ptid": person_tag_id, "min_score": min_score, "limit": limit}
-    # `saved`: what a sweep or scan suggested them at, which may come from one very alike face rather
-    # than the average, so it is never shown as less than that.
-    cand = f"""
-                SELECT id, photo_id, status, embedding_v,
-                       CASE WHEN status = 'suggested' THEN best_match_score END AS saved
-                FROM faces
-                WHERE status IN ('unconfirmed', 'suggested') AND embedding_v IS NOT NULL {skip}
-    """
-    if centroid_count > 0:
-        q = _sql(f"""
-            WITH cand AS ({cand})
-            SELECT c.id, c.photo_id, c.status,
-                   greatest(MAX(1 - (c.embedding_v <=> pc.embedding_v)), MAX(c.saved)) AS score
-            FROM cand c
-            CROSS JOIN (
-                SELECT embedding_v FROM person_centroids
-                WHERE person_tag_id = :ptid AND embedding_v IS NOT NULL
-            ) pc
-            GROUP BY c.id, c.photo_id, c.status
-            HAVING MAX(1 - (c.embedding_v <=> pc.embedding_v)) >= :min_score OR c.status = 'suggested'
-            ORDER BY (c.status = 'suggested') DESC, score DESC
-            LIMIT :limit
-        """)
+            "ORDER BY best_match_score DESC NULLS LAST, id LIMIT :limit"), {"limit": limit})).all()
     else:
-        q = _sql(f"""
-            WITH cand AS ({cand}),
-            ref AS (
-                SELECT embedding_v FROM faces
-                WHERE status = 'confirmed' AND person_tag_id = :ptid AND embedding_v IS NOT NULL
-                LIMIT 50
-            )
-            SELECT c.id, c.photo_id, c.status,
-                   greatest(MAX(1 - (c.embedding_v <=> ref.embedding_v)), MAX(c.saved)) AS score
-            FROM cand c
-            CROSS JOIN ref
-            GROUP BY c.id, c.photo_id, c.status
-            HAVING MAX(1 - (c.embedding_v <=> ref.embedding_v)) >= :min_score OR c.status = 'suggested'
-            ORDER BY (c.status = 'suggested') DESC, score DESC
-            LIMIT :limit
-        """)
-    rows = (await db.execute(q, params)).fetchall()
-    if not rows:
-        return []
-
-    photo_ids = list({r[1] for r in rows})
-
-    # Birth-date filtering — drop suggestions on photos taken before a configured person's birth date.
-    person_min_dates = await _resolve_person_min_dates(db)
-    photo_dates: dict = {}
-    if person_min_dates and person_tag_id in person_min_dates:
-        pd_rows = (await db.execute(
-            select(Photo.id, Photo.taken_at).where(Photo.id.in_(photo_ids))
-        )).fetchall()
-        photo_dates = {r[0]: (r[1].date() if r[1] else None) for r in pd_rows}
-
-    results: list[dict] = []
-    for fid, photo_id, status, score in rows:
-        if person_min_dates and person_tag_id in person_min_dates:
-            pdate = photo_dates.get(photo_id)
-            if pdate is not None and pdate < person_min_dates[person_tag_id]:
-                continue
-        results.append({
-            "face_id": str(fid),
-            "photo_id": photo_id,
-            "status": status,
-            "score": round(float(score), 2),
-        })
-    return results
+        faces = (await possible_faces(db, person_tag_id, min_score)).get(person_tag_id, [])[:limit]
+    return [{"face_id": str(f), "photo_id": p, "status": s, "score": round(float(c), 2)} for f, p, s, c in faces]
 
 
 # /suggestions and /unassigned (top-3-ranked-suggestions-per-face endpoints) were

@@ -610,8 +610,8 @@ export const api = {
       get<FaceOut[]>('/api/faces/', params),
     unassignedCount: () => get<{ count: number }>('/api/faces/unassigned/count'),
     ignoredCount: () => get<{ count: number }>('/api/faces/ignored/count'),
-    suggestionsPeople: (params?: { min_score?: number }) =>
-      get<Array<{ person_id: number; person_name: string; count: number }>>('/api/faces/suggestions/people', params),
+    suggestionsPeople: () =>
+      get<Array<{ person_id: number; person_name: string; count: number; suggested: number }>>('/api/faces/suggestions/people'),
     candidates: (params: { person_tag_id: number; limit?: number; min_score?: number }) =>
       get<Array<{ face_id: string; photo_id: number; status: string; score: number }>>('/api/faces/candidates', params),
     recentAuto: (params?: { limit?: number; offset?: number }) =>

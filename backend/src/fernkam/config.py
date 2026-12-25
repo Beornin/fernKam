@@ -57,9 +57,6 @@ class Settings(BaseSettings):
     min_face_px: int = 30              # MIN_FACE_PX: ignore crops smaller than this
     min_blur_score: float = 10.0       # MIN_BLUR_SCORE: Laplacian variance (0=disabled)
 
-    # Minimum best_match_score for a confirmed face to be used as a k-NN reference
-    min_ref_score: float = 0.55        # MIN_REF_SCORE
-
     # Person birth dates — JSON map of person name → ISO date string
     # Faces suggested for these people on photos taken BEFORE their birth date are dropped.
     # Example: PERSON_MIN_DATES='{"Alice": "2018-03-22", "Bob": "2024-05-18"}'

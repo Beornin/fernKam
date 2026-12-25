@@ -8,9 +8,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import uuid
 from collections import defaultdict
 from datetime import datetime
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from sqlalchemy import exists, select, update
 from sqlalchemy.orm import aliased
@@ -38,6 +39,11 @@ STILL_UNREVIEWED = Face.status.in_(("unconfirmed", "suggested"))
 # "Ignored" is listed and suggested like a person with very many faces. It has no tag (ignored faces
 # have no person_tag_id), so 0 stands for it; a face suggested as Ignored is 'suggested' with no person.
 IGNORED = 0
+# One look-alike face is weaker evidence than an average of many: to be offered it has to be this much more alike.
+LOOKS_LIKE_ONE = 0.10
+# A face at least this like a person's average could be them. Measured on this library: 97% of people's own
+# faces pass, and about 1 stranger in 500 for someone with many faces (0.30 passes 1-2% more, and twice the strangers).
+POSSIBLE = 0.35
 # For a table `near` (embedding_v, score against ignored faces): how alike the closest face someone
 # has a name on. A face that alike at the auto-confirm level is never ignored for you, however close an
 # ignored face is: otherwise one ignored photo of someone swallows the next one, and that one the next.
@@ -131,17 +137,25 @@ def _sensitivity_to_thresholds(sensitivity: float) -> tuple[float, float, float]
     return round(thresh, 4), round(margin, 4), round(floor, 4)
 
 
-async def _thresholds(db):
+class Thresholds(NamedTuple):
+    auto: float
+    suggest: float
+    k: int
+    votes: int
+    margin: float
+    min_det: float
+    min_px: int
+    min_blur: float
+    floor: float
+
+
+async def _thresholds(db) -> Thresholds:
     from fernkam.config import get_settings
     s = get_settings()
     sensitivity = await _resolve_sensitivity(db)
     auto_thresh, margin, floor = _sensitivity_to_thresholds(sensitivity)
-    return (
-        auto_thresh, s.suggest_thresh,
-        s.knn_k, s.knn_min_votes, margin, s.min_ref_score,
-        s.min_det_score, s.min_face_px, s.min_blur_score,
-        floor,
-    )
+    return Thresholds(auto_thresh, s.suggest_thresh, s.knn_k, s.knn_min_votes, margin,
+                      s.min_det_score, s.min_face_px, s.min_blur_score, floor)
 
 
 def _adaptive_auto_confirm_thresh(base: float, face_count: int, floor: float = 0.80) -> float:
@@ -225,7 +239,7 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
     """
     from sqlalchemy import text as _sql
 
-    auto_thresh, suggest_thresh, knn_k, min_votes, margin, min_ref_score, min_det, min_px, min_blur, adaptive_floor = await _thresholds(db)
+    auto_thresh, suggest_thresh, knn_k, min_votes, margin, min_det, min_px, min_blur, adaptive_floor = await _thresholds(db)
 
     since_filter = "AND created_at > :since_dt" if since_dt else ""
     since_params: dict = {"since_dt": since_dt} if since_dt else {}
@@ -309,13 +323,12 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
             ) c
         """)
 
-    # (query, auto-confirm at, offer at). One look-alike face is weaker evidence than an average of many,
-    # so it has to be more alike. None: the person's own adaptive threshold.
+    # (query, auto-confirm at, offer at). None: the person's own adaptive threshold. Every face you confirmed
+    # is compared with, whatever it had scored: the weak ones are the photos the matcher was missing.
     pools = [(against(
         "SELECT person_tag_id, embedding_v, confirmed_by IS DISTINCT FROM 'auto' AS named FROM faces "
-        "WHERE status = 'confirmed' AND person_tag_id IS NOT NULL AND embedding_v IS NOT NULL "
-        "AND (best_match_score IS NULL OR best_match_score >= :ref_min)"
-    ), auto_thresh + 0.05, suggest_thresh + 0.10)]
+        "WHERE status = 'confirmed' AND person_tag_id IS NOT NULL AND embedding_v IS NOT NULL"
+    ), auto_thresh + 0.05, suggest_thresh + LOOKS_LIKE_ONE)]
     if centroid_count > 0:
         pools.append((against(
             "SELECT person_tag_id, embedding_v, true AS named FROM person_centroids WHERE embedding_v IS NOT NULL"
@@ -324,7 +337,6 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
         "exclude_count": len(auto_ignore) + len(like_ignored),
         "exclude_ids": [str(x) for x in (*auto_ignore, *like_ignored)],
         "k": knn_k,
-        "ref_min": min_ref_score,
         **since_params,
         **quality_params,
     }
@@ -536,6 +548,63 @@ async def _auto_confirm_sweep(db, since_dt: Optional[datetime] = None) -> dict:
     }
 
 
+async def possible_faces(db, person_tag_id: Optional[int] = None, min_score: float = POSSIBLE) -> dict[int, list]:
+    """Person → every unreviewed face that could be them, as (id, photo_id, status, score): the ones suggested
+    for them first, then by score. Face Review's list counts these and its grid shows them, so they agree.
+
+    Could be them: suggested for them, or at least `min_score` like one of their averages. Left out: a face
+    saved under another name or as Ignored (it is in that grid), one in a photo where they are already confirmed
+    (one face per photo; a twins tag may repeat), and one in a photo from before they were born.
+    """
+    from sqlalchemy import text as _sql
+
+    whose = "AND person_tag_id = :p" if person_tag_id is not None else ""
+    averages = (await db.execute(_sql(f"""
+        SELECT person_tag_id, vector_send(embedding_v) FROM person_centroids WHERE embedding_v IS NOT NULL {whose}
+        UNION ALL   -- no average yet: their confirmed faces
+        SELECT person_tag_id, vector_send(embedding_v) FROM faces f
+        WHERE status = 'confirmed' AND embedding_v IS NOT NULL AND person_tag_id IS NOT NULL {whose}
+          AND NOT EXISTS (SELECT 1 FROM person_centroids c WHERE c.person_tag_id = f.person_tag_id)
+    """), {"p": person_tag_id} if whose else {})).all()
+    # ponytail: reads all 19,000 unreviewed face prints each time (0.4 s); keep them in memory if that grows
+    faces = (await db.execute(_sql("""
+        SELECT id, photo_id, status, person_tag_id, best_match_score, vector_send(embedding_v),
+               ARRAY(SELECT c.person_tag_id FROM faces c WHERE c.photo_id = f.photo_id
+                     AND c.status = 'confirmed' AND c.person_tag_id IS NOT NULL),
+               (SELECT taken_at::date FROM photos WHERE photos.id = f.photo_id)
+        FROM faces f
+        WHERE embedding_v IS NOT NULL AND (status = 'unconfirmed' OR status = 'suggested' AND person_tag_id IS NOT NULL)
+    """))).all()
+    if not averages or not faces:
+        return {}
+    twins = set((await db.execute(select(Tag.id).where(TWINS_SQL))).scalars())
+    born = await _resolve_person_min_dates(db)
+
+    def match() -> dict[int, list]:
+        import numpy as np
+        sims = _unit([f[5] for f in faces]) @ _unit([v for _, v in averages]).T
+        columns: dict = defaultdict(list)
+        for i, (p, _) in enumerate(averages):
+            columns[p].append(i)
+        name = np.array([f[3] or 0 for f in faces])
+        suggested = np.array([f[2] == "suggested" for f in faces])
+        found: dict = {}
+        for p, cols in columns.items():
+            best = sims[:, cols].max(axis=1)
+            mine = []
+            for i in np.flatnonzero(((name == 0) | (name == p)) & (suggested | (best >= min_score))):
+                fid, photo, status, _, saved, _, here, taken = faces[i]
+                if p in here and p not in twins or p in born and taken and taken < born[p]:
+                    continue
+                # a suggestion may come from one very alike face rather than the average: never shown as less
+                mine.append((fid, photo, status, max(float(best[i]), float(saved or 0) if suggested[i] else 0.0)))
+            if mine:
+                found[p] = sorted(mine, key=lambda f: (f[2] != "suggested", -f[3]))
+        return found
+
+    return await asyncio.get_running_loop().run_in_executor(None, match)
+
+
 async def _rebuild_person_centroids(
     db, n_clusters: int = 3, person_ids: "Optional[set[int]]" = None
 ) -> dict:
@@ -670,43 +739,44 @@ def _kmeans_np(X, k: int, n_iter: int = 25):
     return centers, assignments
 
 
-async def _auto_confirm_similar(db, person_tag_id: int, seed_face_ids: list) -> None:
-    """Auto-confirm any unconfirmed/suggested faces whose nearest seed scores
-    >= AUTO_CONFIRM_THRESH. Single indexed pgvector LATERAL query."""
+async def _learn_from(db, person_tag_id: int, seeds: dict) -> None:
+    """Faces just confirmed as this person ({face: may it confirm others}) teach at once, not at the next
+    sweep. An unreviewed face very like one that may is confirmed too; one fairly like any of them is
+    suggested, unless the name already saved on it is nearer. Same levels as the sweep's."""
     from sqlalchemy import text as _sql
 
-    seed_str = [str(x) for x in seed_face_ids]
-    if not seed_str:
+    t = await _thresholds(db)
+    vectors = (await db.execute(_sql(
+        "SELECT id::text, vector_send(embedding_v) FROM faces "
+        "WHERE id = ANY(CAST(:ids AS uuid[])) AND embedding_v IS NOT NULL"), {"ids": [str(x) for x in seeds]})).all()
+    others = (await db.execute(_sql(
+        "SELECT id, vector_send(embedding_v) FROM faces "
+        "WHERE status IN ('unconfirmed', 'suggested') AND embedding_v IS NOT NULL "
+        "AND (CAST(:born AS date) IS NULL OR NOT EXISTS (SELECT 1 FROM photos p "   # not on a photo from before they were born
+        "WHERE p.id = faces.photo_id AND p.taken_at::date < CAST(:born AS date)))"
+    ), {"born": (await _resolve_person_min_dates(db)).get(person_tag_id)})).all()
+    if not vectors or not others:
         return
+    loop = asyncio.get_running_loop()
+    sure = {str(x) for x, may_confirm in seeds.items() if may_confirm}
+    sure_vectors = [v for i, v in vectors if i in sure]
+    ids, scores = await loop.run_in_executor(None, _alike, others, [v for _, v in vectors], t.suggest + LOOKS_LIKE_ONE - 0.005)
+    auto_ids = (await loop.run_in_executor(None, _alike, others, sure_vectors, t.auto - 0.005))[0] if sure_vectors else []
+    if ids:
+        await db.execute(_sql(
+            "UPDATE faces SET status = 'suggested', person_tag_id = :p, best_match_score = u.s "
+            "FROM unnest(CAST(:ids AS uuid[]), CAST(:ss AS numeric(5,4)[])) AS u(id, s) "
+            "WHERE faces.id = u.id AND (faces.status = 'unconfirmed' "
+            "OR faces.status = 'suggested' AND coalesce(faces.best_match_score, 0) < u.s)"
+        ), {"p": person_tag_id, "ids": ids, "ss": scores})
+    if auto_ids:
+        await _confirm_alike(db, person_tag_id, [uuid.UUID(i) for i in auto_ids])
+    await drop_clashing_suggestions(db)
+    await db.commit()
 
-    q = _sql(
-        """
-        WITH unc AS (
-            SELECT id, embedding_v
-            FROM faces
-            WHERE status IN ('unconfirmed', 'suggested')
-              AND embedding_v IS NOT NULL
-        )
-        SELECT u.id
-        FROM unc u
-        CROSS JOIN LATERAL (
-            SELECT embedding_v
-            FROM faces
-            WHERE id = ANY(CAST(:seeds AS uuid[]))
-              AND embedding_v IS NOT NULL
-              AND (best_match_score IS NULL OR best_match_score >= :ref_min)
-            ORDER BY embedding_v <=> u.embedding_v
-            LIMIT 1
-        ) s
-        WHERE 1 - (u.embedding_v <=> s.embedding_v) >= :thresh
-        """
-    )
-    thresholds = await _thresholds(db)
-    auto_thresh, min_ref_score = thresholds[0], thresholds[5]
-    rows = (await db.execute(q, {"seeds": seed_str, "thresh": auto_thresh - 0.005, "ref_min": min_ref_score})).fetchall()
-    auto_ids = [r[0] for r in rows]
-    if not auto_ids:
-        return
+
+async def _confirm_alike(db, person_tag_id: int, auto_ids: list) -> None:
+    """Confirm these as this person, one face per photo (a twins tag may repeat). The caller commits."""
 
     tag_name = (await db.execute(select(Tag.name).where(Tag.id == person_tag_id))).scalar_one_or_none()
     if not is_twins(tag_name):
@@ -740,37 +810,23 @@ async def _auto_confirm_similar(db, person_tag_id: int, seed_face_ids: list) -> 
             update(Face).where(in_ids(Face.id, auto_ids), STILL_UNREVIEWED)
             .values(person_tag_id=person_tag_id, status="confirmed", confirmed_by="auto")
         )
-        await db.commit()
 
 
 # ──────────────────────── learn-from-manual-confirm ───────────────────────────
 
-async def _relearn_person_bg(
-    person_tag_id: int, seed_face_ids: list, *, propagate: bool = True
-) -> None:
-    """Background job to run after a human confirms faces for one person.
+async def _relearn_person_bg(person_tag_id: int, seeds: dict) -> None:
+    """Background job after a human confirms faces of one person ({face: may it confirm others}).
 
-    Two halves, and they are not redundant:
-
-    * `_auto_confirm_similar` searches every unreviewed face against the newly
-      confirmed ones used directly as seeds, so it takes effect immediately.
-    * `_rebuild_person_centroids` refreshes the averaged embedding that drives
-      *ranked suggestions*. That used to happen only inside a full auto-confirm
-      sweep, so suggestions kept scoring against a centroid which had never seen
-      the faces just confirmed by hand.
-
-    `propagate=False` skips the seed search for large bulk assigns (which would
-    hammer the DB) while still refreshing the centroid, which is cheap and is
-    exactly what a freshly labelled cluster needs.
+    Two halves, and they are not redundant: `_learn_from` compares every unreviewed face with the new
+    ones, and `_rebuild_person_centroids` refreshes the averages the review grid scores against.
     """
     from fernkam.db.session import async_session_factory
     try:
         async with async_session_factory() as bg_db:
             if person_tag_id == IGNORED:   # "Ignored" has no likeness to average: its new faces are searched
-                await _suggest_like_ignored(bg_db, seed_face_ids)
+                await _suggest_like_ignored(bg_db, list(seeds))
                 return
-            if propagate:
-                await _auto_confirm_similar(bg_db, person_tag_id, seed_face_ids)
+            await _learn_from(bg_db, person_tag_id, seeds)
             await _rebuild_person_centroids(bg_db, person_ids={person_tag_id})
     except Exception as exc:  # noqa: BLE001
         logger.warning("relearn person %s failed: %s", person_tag_id, exc)
@@ -791,10 +847,10 @@ async def _suggest_like_ignored(db, face_ids: list) -> None:
         "WHERE (status = 'unconfirmed' OR status = 'suggested' AND person_tag_id IS NULL) "
         "AND embedding_v IS NOT NULL AND (det_score IS NULL OR det_score >= :min_det) "
         "AND (:min_px = 0 OR w >= :min_px AND h >= :min_px) AND (blur_score IS NULL OR blur_score >= :min_blur)"
-    ), {"min_det": thresholds[6] or 0.0, "min_px": thresholds[7] or 0, "min_blur": thresholds[8] or 0.0})).all()
+    ), {"min_det": thresholds.min_det or 0.0, "min_px": thresholds.min_px or 0, "min_blur": thresholds.min_blur or 0.0})).all()
     if not others:
         return
-    ids, scores = await asyncio.get_running_loop().run_in_executor(None, _alike, others, seeds, thresholds[1] - 0.005)
+    ids, scores = await asyncio.get_running_loop().run_in_executor(None, _alike, others, seeds, thresholds.suggest - 0.005)
     await db.execute(_sql(f"""
         WITH near AS (
             SELECT u.id, u.score, f.embedding_v
@@ -808,8 +864,15 @@ async def _suggest_like_ignored(db, face_ids: list) -> None:
         WHERE faces.id = w.id
           AND (faces.status = 'unconfirmed' OR faces.status = 'suggested' AND faces.person_tag_id IS NULL)
           AND w.score > w.named AND w.named < :auto
-    """), {"ids": ids, "scores": scores, "auto": thresholds[0] - 0.005})
+    """), {"ids": ids, "scores": scores, "auto": thresholds.auto - 0.005})
     await db.commit()
+
+
+def _unit(blobs: list):
+    """vector_send bytes (a 4-byte header, then big-endian float32) → a matrix of unit vectors."""
+    import numpy as np
+    a = np.frombuffer(b"".join(b[4:] for b in blobs), dtype=">f4").reshape(len(blobs), -1).astype(np.float32)
+    return a / np.linalg.norm(a, axis=1, keepdims=True)
 
 
 def _alike(others: list, seeds: list, thresh: float) -> tuple[list, list]:
@@ -817,24 +880,20 @@ def _alike(others: list, seeds: list, thresh: float) -> tuple[list, list]:
     Blocking: run it in an executor. numpy, because in SQL 500 new faces against 20,000 took 128 s."""
     import numpy as np
 
-    def unit(blobs):   # vector_send: a 4-byte header, then big-endian float32
-        a = np.frombuffer(b"".join(b[4:] for b in blobs), dtype=">f4").reshape(len(blobs), -1).astype(np.float32)
-        return a / np.linalg.norm(a, axis=1, keepdims=True)
-
-    score = (unit([v for _, v in others]) @ unit(seeds).T).max(axis=1)
+    score = (_unit([v for _, v in others]) @ _unit(seeds).T).max(axis=1)
     hits = np.flatnonzero(score >= thresh)
     return [str(others[i][0]) for i in hits], [float(score[i]) for i in hits]
 
 
-_relearn_seeds: dict[int, set] = {}            # person → faces confirmed since their last run began
+_relearn_seeds: dict[int, dict] = {}           # person → {face confirmed since their last run began: may it confirm others}
 _relearn_tasks: dict[int, asyncio.Task] = {}
 
 
-def relearn_soon(person_tag_id: int, face_ids: list, *, propagate: bool = True) -> None:
+def relearn_soon(person_tag_id: int, face_ids: list, *, may_confirm: bool = True) -> None:
     """Learn from a confirm in the background. One run per person at a time: confirms that arrive
     while it runs share the next one, instead of each starting its own over the same faces (5 s for
-    16,000 of them)."""
-    _relearn_seeds.setdefault(person_tag_id, set()).update(face_ids if propagate else ())
+    16,000 of them). `may_confirm`: very alike faces are confirmed too, not only suggested."""
+    _relearn_seeds.setdefault(person_tag_id, {}).update(dict.fromkeys(face_ids, may_confirm))
     task = _relearn_tasks.get(person_tag_id)
     if task is None or task.done():
         _relearn_tasks[person_tag_id] = spawn(_relearn_queued(person_tag_id), name="fernkam-relearn-person")
@@ -842,8 +901,7 @@ def relearn_soon(person_tag_id: int, face_ids: list, *, propagate: bool = True) 
 
 async def _relearn_queued(person_tag_id: int) -> None:
     while person_tag_id in _relearn_seeds:
-        seeds = _relearn_seeds.pop(person_tag_id)
-        await _relearn_person_bg(person_tag_id, list(seeds), propagate=bool(seeds))
+        await _relearn_person_bg(person_tag_id, _relearn_seeds.pop(person_tag_id))
 
 
 async def relearned(person_tag_id: int) -> None:

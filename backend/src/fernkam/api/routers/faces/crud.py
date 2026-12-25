@@ -111,11 +111,9 @@ async def batch_assign_faces(
     await db.commit()
 
     if status == "confirmed" and person_tag_id:
-        # Seed propagation is skipped for large bulk assigns (e.g. acceptAllSuggested)
-        # because it would hammer the DB; the explicit "Batch Assign" sweep handles
-        # those. The centroid refresh still runs either way, which is what a freshly
-        # labelled cluster needs so its faces immediately improve ranked suggestions.
-        relearn_soon(person_tag_id, list(uuids), propagate=len(uuids) <= 5)
+        # Every one of them teaches. After a bulk accept its look-alikes are only suggested, never
+        # confirmed for you: nobody looked at each face, so one wrong one must not spread by itself.
+        relearn_soon(person_tag_id, list(uuids), may_confirm=len(uuids) <= 5)
     elif status == "ignored":
         relearn_soon(IGNORED, list(uuids))
 
@@ -178,7 +176,7 @@ async def update_face(face_id: UUID, payload: FaceUpdate, db: DB) -> FaceOut:
             raise HTTPException(409, "Person already confirmed in this photo")
 
     # This endpoint is only ever called by a human (the review UI) — automation
-    # writes confirmations directly via _auto_confirm_sweep/_auto_confirm_similar/
+    # writes confirmations directly via _auto_confirm_sweep/_learn_from/
     # auto_assign_clusters, not through here. Track provenance for the audit queue.
     if "status" in updates:
         updates["confirmed_by"] = "manual" if updates["status"] == "confirmed" else None

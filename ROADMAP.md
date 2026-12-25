@@ -1756,6 +1756,18 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
   kept in `data/duplicates.json`; videos match only as identical files. `test_visual_copies.py`; page
   checked with saves blocked at 1400x900 and 900x600. Auto-clean now moves tags by id (two tags
   of one name no longer break it).
+- **Face Review lists everyone, and every confirm teaches** (2026-12-24). The left list showed only
+  people with a saved suggestion: 7 of 85. It now shows all of them, and the number is every
+  unreviewed face that could be them: the suggestions, and any face 35% or more like their average.
+  One function answers both the list and the grid (`possible_faces`, 0.5 s for 19,100 faces), so
+  they agree. Held out by day, 97% of people's own faces reach 35%, and about 1 stranger in 500;
+  30% finds 1-2% more and lets in up to twice the strangers.
+  Faces confirmed after scoring under 55% were never compared with one to one (`MIN_REF_SCORE`,
+  now gone): 8,775 of 55,129, nearly all of them named by hand or by the import. As examples they
+  are as good as the rest (right person 99.8-100% of the time at 60% and up), and 380 unreviewed
+  faces match one of them and nothing else. A confirm, one or many, now suggests its look-alikes
+  at once instead of at the next sweep; only one-by-one confirms may confirm others.
+  `test_face_sweep.py`, `test_face_clash.py`.
 - **Ready to share** (2026-12-09). Every version of every file and every commit message was
   scanned for personal details and secrets: a personal test video and old local database
   passwords were found in early commits and removed from the whole history, along with paths

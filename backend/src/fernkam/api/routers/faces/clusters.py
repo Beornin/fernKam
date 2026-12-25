@@ -86,9 +86,6 @@ async def list_clusters(
     with member face crops and a top suggested person (centroid k-NN)."""
     from collections import defaultdict
     from sqlalchemy import text as _sql
-    from fernkam.config import get_settings
-
-    ref_min = get_settings().min_ref_score
 
     # 1. Page of cluster ids ordered by current (still-unconfirmed) size.
     page_q = _sql("""
@@ -149,12 +146,11 @@ async def list_clusters(
                 SELECT person_tag_id, embedding_v FROM faces
                 WHERE status = 'confirmed' AND person_tag_id IS NOT NULL
                   AND embedding_v IS NOT NULL
-                  AND (best_match_score IS NULL OR best_match_score >= :ref_min)
                 ORDER BY embedding_v <=> s.embedding_v LIMIT 5
             ) c
         """)
         knn_rows = (await db.execute(
-            knn_q, {"ids": sample_ids, "ref_min": ref_min}
+            knn_q, {"ids": sample_ids}
         )).fetchall()
 
         # cid -> {person_id -> best_score}
@@ -245,7 +241,6 @@ async def auto_assign_clusters(
     from sqlalchemy import text as _sql
     from fernkam.task_manager import task_manager
     from fernkam.db.session import async_session_factory as _factory
-    from fernkam.config import get_settings
 
     task_id = await task_manager.create_task(
         "cluster_auto_assign",
@@ -258,8 +253,6 @@ async def auto_assign_clusters(
         checked = 0
         try:
             async with _factory() as bg_db:
-                ref_min = get_settings().min_ref_score
-
                 cid_rows = (await bg_db.execute(_sql("""
                     SELECT fc.cluster_id
                     FROM face_clusters fc
@@ -315,10 +308,9 @@ async def auto_assign_clusters(
                                 SELECT person_tag_id, embedding_v FROM faces
                                 WHERE status = 'confirmed' AND person_tag_id IS NOT NULL
                                   AND embedding_v IS NOT NULL
-                                  AND (best_match_score IS NULL OR best_match_score >= :ref_min)
                                 ORDER BY embedding_v <=> s.embedding_v LIMIT 1
                             ) c
-                        """), {"ids": sample_ids, "ref_min": ref_min})).fetchall()
+                        """), {"ids": sample_ids})).fetchall()
 
                         for fid, pid, score in knn_rows:
                             if pid is None:
