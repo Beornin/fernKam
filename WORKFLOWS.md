@@ -181,7 +181,7 @@ double-click to open the photo. **Whole photo** shows each face in its picture w
 | O | someone else (or a new person) |
 | I / D | ignore / delete |
 | X | skip for now |
-| Ctrl+Z, Ctrl+A, ← → | undo, select all, move |
+| Ctrl+Z, Ctrl+A, ← → | undo (all but a delete), select all, move |
 
 Faces can also be named, changed or deleted in the viewer. What you decide flags the photo "needs
 sync" if its file may hold the name.

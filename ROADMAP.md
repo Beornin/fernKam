@@ -1796,8 +1796,8 @@ once a photo had been sorted by hand into its folder, and edits saved loose in A
 - **Face Review and Wildlife Review are one tool** (2026-12-25, `ReviewTool.svelte`,
   `review.svelte.ts`). On the left what to go through: Everyone, Unknown faces, Recently
   auto-confirmed, each person, or each *folder*. On the right one grid under headings: click, Shift or
-  drag to select, confirm the selection, a heading, or all above the *Sure ≥* slider. Every action
-  can be undone (Ctrl+Z), tiles leave at once, and the matching runs behind.
+  drag to select, confirm the selection, a heading, or all above the *Sure ≥* slider. Everything but
+  deleting a face can be undone (Ctrl+Z), tiles leave at once, and the matching runs behind.
 - **Wildlife Review** (2026-12-25, `species_match.py`, `wildlife.py`). Photos without a species, under
   the one they look like, beside approved examples; and approved ones that look like another.
   - *How*: all species at once, by linear discriminant analysis on the BioCLIP 2 vectors, then the
