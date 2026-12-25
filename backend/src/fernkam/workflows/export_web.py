@@ -31,7 +31,8 @@ from fernkam.workflows.shared import RAW_EXTENSIONS, format_elapsed
 
 IMAGES = {".jpg", ".jpeg", ".tif", ".tiff", ".png", ".webp"}   # what Pillow opens
 
-_EDITED = re.compile(r"^(edited|edit|final|export)(?=[_\- ])|[_\- ]+(dxo.*|edited|edit|final|export|copy|enhanced.*|\(\d+\))$", re.I)
+# What an edit or a copy adds to a name. A number alone is another picture: "June 1995 (2).tif" is not "June 1995 (1).tif".
+_EDITED = re.compile(r"^(edited|edit|final|export)(?=[_\- ])|[_\- ]+(dxo.*|enhanced.*|(edited|edit|final|export|copy)( ?\(\d+\))?)$", re.I)
 _SPECIES = re.compile(r"^(?P<common>[^()]+?)(?:\s+-\s+(?P<note>[^()]+?)|\s+\((?i:aka)\s+(?P<aka>[^()]+?)\))?"
                       r"\s*\((?P<latin>[A-Z][a-z]+(?: [a-z.]+)*)\)\s*$")
 

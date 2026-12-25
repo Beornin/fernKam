@@ -19,6 +19,7 @@ def main() -> None:
     shot = ["_DSC7763.NEF", "_DSC7763.NEF.dop", "edited_DSC7763.jpg", "_DSC7763-DxO_DeepPRIME 3.dng", "_DSC7763.jpg"]
     assert {file_key(n) for n in shot} == {"dsc7763"}, [file_key(n) for n in shot]
     assert file_key("_DSC7764.NEF") != file_key("_DSC7763.NEF")
+    assert file_key("Unidentified (66) (6).tif") != file_key("Unidentified (85) (5).tif")   # scans: not one shot
     assert file_key("Pallid Cave Crayfish (Procambarus pallidus)017001.tif").endswith("017001")
 
     assert [subdir_for(n) for n in ("_DSC1.NEF", "_DSC1.NEF.dop", "_DSC1.dng", "_DSC1.jpg", "edited_DSC1.tif")] == \

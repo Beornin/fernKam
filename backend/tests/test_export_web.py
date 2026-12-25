@@ -17,7 +17,8 @@ def test_camera_names():
 def test_core_stem_finds_the_original():
     assert core_stem("edited_DSC6748.jpg") == "_DSC6748"
     assert core_stem("_5_I7993-DxO_DeepPRIME 3.jpg") == "_5_I7993"
-    assert core_stem("IMG_1234 - Copy.jpg") == "IMG_1234"
+    assert core_stem("IMG_1234 - Copy.jpg") == core_stem("IMG_1234 - Copy (2).jpg") == "IMG_1234"
+    assert core_stem("Unidentified (66) (6).tif") == "Unidentified (66) (6)", "a numbered slide is a picture of its own"
     assert core_stem("_DSC0001.jpg") == "_DSC0001"
 
 
